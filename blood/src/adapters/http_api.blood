@@ -241,15 +241,6 @@ priv fn extract_params_from_map(entries: Vec<neo4blood.core.PropEntry>) -> Vec<n
     []
 }
 
-priv fn serve_asset_file(assets_dir: str, rel_name: str, content_type: str) -> HttpResponse needs { std.sys.Fs } {
-    let full = std.path.join(assets_dir, rel_name)
-    let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
-    match txt_opt {
-        .Some(content) => HttpResponse { status: 200, reason: "OK", content_type: content_type.clone(), body: content }
-        .None => json_resp(404, "Not Found", "{\"errors\":[{\"code\":\"Neo.ClientError.Request.Invalid\",\"message\":\"Asset not found: $rel_name\"}]}")
-    }
-}
-
 pub fn handle_http_request(
     req: HttpRequest,
     mut db: DatabaseEngine,
@@ -259,18 +250,7 @@ pub fn handle_http_request(
         return HttpResponse { status: 204, reason: "No Content", content_type: "text/plain", body: "" }
     }
 
-    // Static Graph Explorer UI assets (no auth required for UI shell)
-    if req.method == "GET" && (req.path == "/" || req.path == "/explorer" || req.path == "/explorer/") {
-        return serve_asset_file(cfg.assets_dir, "index.html", "text/html; charset=utf-8")
-    }
-    if req.method == "GET" && (req.path == "/explorer/explorer.css" || req.path == "/explorer.css") {
-        return serve_asset_file(cfg.assets_dir, "explorer.css", "text/css; charset=utf-8")
-    }
-    if req.method == "GET" && (req.path == "/explorer/explorer.js" || req.path == "/explorer.js") {
-        return serve_asset_file(cfg.assets_dir, "explorer.js", "application/javascript; charset=utf-8")
-    }
-
-    // Health check
+    // Health & status check
     if req.method == "GET" && (req.path == "/health" || req.path.ends_with("/status")) {
         let nc = db.store.live_node_count()
         let rc = db.store.live_rel_count()
@@ -282,71 +262,6 @@ pub fn handle_http_request(
     let auth_check = try check_basic_auth(cfg, req.auth_header)
     if auth_check is .Err(e) {
         return json_resp(401, "Unauthorized", "{\"errors\":[${e.to_json()}]}")
-    }
-
-    // Explorer live schema endpoint: GET /db/{db}/explorer/schema
-    if req.method == "GET" && req.path.ends_with("/explorer/schema") {
-        let schema_json = neo4blood.core.build_schema_summary_json(db.store, db.db_name)
-        return json_resp(200, "OK", schema_json)
-    }
-
-    // Explorer sample Movies graph loader: POST /db/{db}/explorer/sample
-    if req.method == "POST" && req.path.ends_with("/explorer/sample") {
-        let seed_res = try db.seed_movies()
-        match seed_res {
-            .Err(e) => return json_resp(e.http_status, "Error", "{\"errors\":[${e.to_json()}]}")
-            .Ok(counters) => {
-                let qres = try db.execute_autocommit("MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m LIMIT 100", [])
-                let graph_json = match qres {
-                    .Ok(r) => neo4blood.core.extract_explorer_graph(db.store, r, true).to_json()
-                    .Err(_) => "{\"nodes\":[],\"relationships\":[]}"
-                }
-                let schema_json = neo4blood.core.build_schema_summary_json(db.store, db.db_name)
-                return json_resp(200, "OK", "{\"counters\":${counters.to_json()},\"schema\":$schema_json,\"graph\":$graph_json}")
-            }
-        }
-    }
-
-    // Explorer neighbor expansion: POST /db/{db}/explorer/expand
-    if req.method == "POST" && req.path.ends_with("/explorer/expand") {
-        let parsed = try parse_json_value(req.body)
-        let .Ok(.Map(entries)) = parsed else {
-            return json_resp(400, "Bad Request", "{\"errors\":[${neo4blood.core.NeoError.invalid_arg("Expected JSON object with nodeId").to_json()}]}")
-        }
-        let .Some(.Int(nid)) = neo4blood.core.map_lookup(entries, "nodeId") else {
-            return json_resp(400, "Bad Request", "{\"errors\":[${neo4blood.core.NeoError.invalid_arg("Missing integer field 'nodeId'").to_json()}]}")
-        }
-        let lim: u64 = match neo4blood.core.map_lookup(entries, "limit") {
-            .Some(.Int(l)) if l > 0 => l.to_u64()
-            _ => 50
-        }
-        let eg = neo4blood.core.expand_node_graph(db.store, nid, lim)
-        return json_resp(200, "OK", "{\"graph\":${eg.to_json()}}")
-    }
-
-    // Explorer Cypher query + graph projection: POST /db/{db}/explorer/query
-    if req.method == "POST" && req.path.ends_with("/explorer/query") {
-        let parsed = try parse_json_value(req.body)
-        let .Ok(.Map(entries)) = parsed else {
-            return json_resp(400, "Bad Request", "{\"errors\":[${neo4blood.core.NeoError.invalid_arg("Expected JSON object with statement").to_json()}]}")
-        }
-        let .Some(.Str(stmt)) = neo4blood.core.map_lookup(entries, "statement") else {
-            return json_resp(400, "Bad Request", "{\"errors\":[${neo4blood.core.NeoError.invalid_arg("Missing string field 'statement'").to_json()}]}")
-        }
-        let params = extract_params_from_map(entries)
-        let t0 = std.sys.Clock.now()
-        let qres = try db.execute_autocommit(stmt, params)
-        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
-        match qres {
-            .Err(e) => return json_resp(e.http_status, "Bad Request", "{\"errors\":[${e.to_json()}],\"executionMs\":$elapsed_ms}")
-            .Ok(res) => {
-                let eg = neo4blood.core.extract_explorer_graph(db.store, res, true)
-                let fields_j = neo4blood.core.labels_to_json(res.fields)
-                let rows_j = rows_to_json(res.rows)
-                let schema_j = neo4blood.core.build_schema_summary_json(db.store, db.db_name)
-                return json_resp(200, "OK", "{\"fields\":$fields_j,\"rows\":$rows_j,\"graph\":${eg.to_json()},\"counters\":${res.counters.to_json()},\"plan\":${neo4blood.core.escape_json_str(res.plan_summary)},\"executionMs\":$elapsed_ms,\"schema\":$schema_j}")
-            }
-        }
     }
 
     // Neo4j HTTP Query API v2: POST /db/{db}/query/v2

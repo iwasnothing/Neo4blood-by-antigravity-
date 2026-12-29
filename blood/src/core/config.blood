@@ -12,7 +12,6 @@ pub struct DbConfig {
     pub auth_enabled: bool = false,
     pub auth_user: str = "neo4j",
     pub auth_password: str = "neo4blood",
-    pub assets_dir: str = "../assets/explorer",
 }
 
 pub fn DbConfig.defaults() -> DbConfig {
@@ -90,8 +89,6 @@ pub fn DbConfig.parse_conf(text: str) -> DbConfig fails { NeoError } {
             cfg.auth_user = val
         } else if key == "neo4blood.auth.password" {
             cfg.auth_password = val
-        } else if key == "neo4blood.assets_dir" {
-            cfg.assets_dir = val
         }
     }
     cfg

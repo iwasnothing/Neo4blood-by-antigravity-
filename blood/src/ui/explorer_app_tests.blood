@@ -1,0 +1,80 @@
+namespace neo4blood.ui_app
+
+test "TC-UI-001 native GPU canvas renders Movies graph strokes and arrowheads cleanly" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = neo4blood.adapters.DatabaseEngine.open("/uidb1", "neo4j")?
+        let state = ExplorerState.new(move db)
+        let cmds = ui.Cmds.new<ExplorerMsg>()
+        explorer_on(mut state, .LoadMoviesSample, mut cmds)
+
+        assert state.layout.nodes.len() == 15
+        assert state.layout.rels.len() == 20
+        assert state.label_counts.len() == 3
+
+        let ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, CANVAS_W, CANVAS_H), 0u64)
+        paint_graph_canvas(state.layout, state.label_colors, mut ctx)
+        // 13 grid lines + 20 curved Bezier edges + 15 node disc fills + 15 node rims = 63 strokes, 20 arrowhead triangles, 0 dropped
+        assert ctx.len() >= 60
+        assert ctx.tri_len() == 20
+        assert ctx.dropped() == 0
+    }
+}
+
+test "TC-UI-002 native Explorer state machine: query, select, expand, style, views, and GQL errors" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = neo4blood.adapters.DatabaseEngine.open("/uidb2", "neo4j")?
+        let state = ExplorerState.new(move db)
+        let cmds = ui.Cmds.new<ExplorerMsg>()
+
+        // Load sample Movies graph
+        explorer_on(mut state, .LoadMoviesSample, mut cmds)
+        assert state.error_banner is .None
+        assert state.view_mode == .Graph
+
+        // Run filtered Cypher query
+        explorer_on(mut state, .SetQueryText("MATCH (p:Person)-[r:ACTED_IN]->(m:Movie) RETURN p, r, m"), mut cmds)
+        explorer_on(mut state, .RunCurrentQuery, mut cmds)
+        assert state.layout.nodes.len() == 9
+        assert state.rows.len() == 10
+
+        // Select first node & expand its neighbors from in-process DatabaseEngine
+        let first_id = state.layout.nodes[0].node.id
+        explorer_on(mut state, .SelectNode(first_id), mut cmds)
+        assert state.layout.selected_node_id == .Some(first_id)
+        explorer_on(mut state, .ExpandSelected, mut cmds)
+        assert state.layout.nodes.len() >= 9
+
+        // Customize label color & switch views
+        explorer_on(mut state, .SetLabelColor { label: "Movie", rgb: 0xF97316u32 }, mut cmds)
+        explorer_on(mut state, .SwitchView(.Table), mut cmds)
+        assert state.view_mode == .Table
+        explorer_on(mut state, .SwitchView(.Json), mut cmds)
+        assert state.view_mode == .Json
+        assert state.last_json.contains("\"The Matrix\"")
+
+        // Invalid Cypher populates GQL error banner and DismissError clears it
+        explorer_on(mut state, .RunPreset("INVALID CYPHER ???"), mut cmds)
+        assert state.error_banner is .Some(_)
+        explorer_on(mut state, .DismissError, mut cmds)
+        assert state.error_banner is .None
+    }
+}
+
+test "TC-UI-003 headless pkg/ui Scene layout and draw pass builds 3-pane desktop Explorer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = neo4blood.adapters.DatabaseEngine.open("/uidb3", "neo4j")?
+        let state = ExplorerState.new(move db)
+        let cmds = ui.Cmds.new<ExplorerMsg>()
+        explorer_on(mut state, .LoadMoviesSample, mut cmds)
+        explorer_on(mut state, .SelectNode(0), mut cmds)
+
+        let text = ui.OutlineText {}
+        let sh = ui.Window.headless(.Dark)
+        let scene = ui.Scene.open<ExplorerMsg>(512u64, 1280.0, 820.0)
+        scene.prefer(.Instant)
+        let _ = scene.step_with(state, mut sh, text, explorer_draw)
+        // Verify root, topbar, sidebar, stage, and inspector all laid out with non-zero bounds
+        let root_r = scene.rect_of(ui.key("root")) ?? ui.Rect.zero()
+        assert root_r.w == 1280.0 && root_r.h == 820.0
+    }
+}

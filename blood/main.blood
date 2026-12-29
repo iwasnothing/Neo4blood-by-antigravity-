@@ -1,7 +1,7 @@
 namespace neo4blood
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out("Neo4blood 2026.11.0 — Neo4j Community Core ported to Blood\n\nUsage:\n  neo4blood serve [--host H] [--http-port P] [--bolt-port B] [--data-dir D] [--assets-dir A] [--config FILE] [--auth-enabled] [--seed-movies]\n  neo4blood exec [--data-dir D] [--format json|table] <CYPHER>\n  neo4blood seed [--data-dir D]\n  neo4blood status [--data-dir D]\n  neo4blood shell [--data-dir D]\n")
+    let _ = try std.sys.Stdio.write_out("Neo4blood 2026.11.0 — Neo4j Community Core & Native Desktop Explorer in Blood\n\nUsage:\n  neo4blood ui [--data-dir D] [--seed-movies]                                   Launch native Blood desktop Graph Explorer\n  neo4blood serve [--host H] [--http-port P] [--bolt-port B] [--data-dir D] [--config FILE] [--auth-enabled] [--seed-movies]\n  neo4blood exec [--data-dir D] [--format json|table] <CYPHER>\n  neo4blood seed [--data-dir D]\n  neo4blood checkpoint [--data-dir D]\n  neo4blood status [--data-dir D]\n  neo4blood shell [--data-dir D]\n")
 }
 
 priv fn format_table(res: neo4blood.core.QueryResult) -> str {
@@ -41,7 +41,7 @@ priv fn format_result_json(res: neo4blood.core.QueryResult) -> str {
     "{\"fields\":$fields_j,\"rows\":$rows_j,\"counters\":${res.counters.to_json()}}\n"
 }
 
-priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Stdio, ui.WindowHost } {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         print_usage()
         return 0
@@ -70,9 +70,6 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
             i += 2
         } else if a == "--data-dir" && i + 1 < args.len() {
             cfg.data_dir = args[i + 1].clone()
-            i += 2
-        } else if a == "--assets-dir" && i + 1 < args.len() {
-            cfg.assets_dir = args[i + 1].clone()
             i += 2
         } else if a == "--config" && i + 1 < args.len() {
             let conf_txt = std.sys.Fs.read_text(args[i + 1]) catch {
@@ -121,6 +118,10 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
             let _ = try std.sys.Stdio.write_out("Seeded Neo4blood Movies sample graph: ${counters.to_json()}\n")
             return 0
         }
+    }
+
+    if cmd == "ui" || cmd == "explorer" {
+        return neo4blood.ui_app.run_desktop_explorer(move db)
     }
 
     if cmd == "checkpoint" {
@@ -192,7 +193,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, ui.WindowHost } {
         let args = std.os.args()
         run_cli(args)
     }

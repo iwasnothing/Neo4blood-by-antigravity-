@@ -1,8 +1,6 @@
 # Neo4blood
 
-**Neo4blood** is an idiomatic, Spec-Driven Development (SDD) port of **Neo4j Community Edition** (`release/2026.11` @ `60ecacb5`) into the **[Blood](https://blood-lang.org/)** programming language (`v0.0.26`), built using **Graphify** knowledge graphs, compile-time typed effects (`needs` / `provide` / `fails`), refinement types (`where`), shrinking `std.Tape` property tests, `pkg/verify` finite state-machine model checking, and an integrated **Neo4j Explorer-style Graph Viewer Web UI**.
-
-![Neo4blood Graph Explorer UI](assets/explorer/screenshot.png)
+**Neo4blood** is an idiomatic, Spec-Driven Development (SDD) port of **Neo4j Community Edition** (`release/2026.11` @ `60ecacb5`) into the **[Blood](https://blood-lang.org/)** programming language (`v0.0.26`), built using **Graphify** knowledge graphs, compile-time typed effects (`needs` / `provide` / `fails`), refinement types (`where`), shrinking `std.Tape` property tests, `pkg/verify` finite state-machine model checking, and a **native Blood `pkg/ui` GPU desktop Graph Explorer app**.
 
 ---
 
@@ -17,15 +15,19 @@
 - **Slice 3 — Durable Binary WAL & ACID Transactions** (`blood/src/adapters/wal.blood`, `storage.blood`)
   - Explicit `needs { std.sys.Fs, std.sys.Clock }` storage engine with CRC32-framed binary WAL (`N4BL` magic), torn-tail-safe crash recovery, atomic snapshot checkpointing, and explicit `BEGIN` / `COMMIT` / `ROLLBACK` isolation.
   - Verified with offline `std.sys.MemFs` crash-recovery tests, shrinking `std.Tape` WAL round-trip property tests, and a `pkg/verify` finite state-machine proof (`TC-MODEL-TX-001`).
-- **Slice 4 — Bolt v5 PackStream Server, HTTP Query API v2, Local Auth & CLI** (`blood/src/adapters/`, `blood/main.blood`)
+- **Slice 4 — Bolt v5 PackStream Server, Headless HTTP Query API v2, Local Auth & CLI** (`blood/src/adapters/`, `blood/main.blood`)
   - **Bolt v5.0–5.4 TCP Protocol**: magic handshake (`60 60 B0 17`), chunked framing, PackStream v1 binary codec (including `Node`, `Relationship`, and `Path` structs), and full connection state machine (`HELLO`, `LOGON`, `LOGOFF`, `ROUTE`, `RUN`, `PULL`, `DISCARD`, `BEGIN`, `COMMIT`, `ROLLBACK`, `RESET`, `GOODBYE`) verified with `pkg/verify` (`TC-MODEL-BOLT-001`) and `std.Tape`.
-  - **HTTP Query API v2 & Transactional Cypher API**: `POST /db/{db}/query/v2`, `POST /db/{db}/tx/commit`, and `GET /health`.
-  - **Single 1.1 MB Native CLI Binary**: `serve`, `exec`, `seed`, `checkpoint`, `status`, and `shell`, wired via top-level `provide { std.sys.Host }` in `blood/main.blood`.
-- **Slice 5 — Neo4blood Graph Explorer Web UI** (`assets/explorer/`)
-  - Zero-CDN, offline-ready Neo4j Explorer-style web UI served directly from `neo4blood serve` on `GET /` and `GET /explorer`.
-  - Interactive force-directed HTML5 Canvas graph viewer (pan, zoom, drag-to-pin, curved parallel edges, hover neighborhood highlight, double-click neighbor expansion via `/explorer/expand`), live Database Schema sidebar, Cypher editor with presets & history, Property Inspector drawer with per-label color/caption customization, Graph/Table/JSON tabs, one-click Movies sample loader, and SVG/JSON export.
+  - **Headless HTTP Query API v2 & Transactional Cypher API**: `POST /db/{db}/query/v2`, `POST /db/{db}/tx/commit`, and `GET /health` (database protocol only — no HTML/web UI served over HTTP).
+  - **Single Native Binary**: `ui` / `explorer`, `serve`, `exec`, `seed`, `checkpoint`, `status`, and `shell`, wired via top-level `provide { std.sys.Host, ui.WindowHost }` in `blood/main.blood`.
+- **Slice 5 — Native Blood Desktop Graph Explorer (`pkg/ui`)** (`blood/src/ui/`)
+  - Pure Blood native GPU desktop application built with `pkg/ui` and `pkg/ui/app` (`ui.app.run`) backed directly by the in-process ACID `DatabaseEngine` (zero HTTP / browser overhead).
+  - **3-Pane Neo4j Explorer Layout**:
+    - **Top Bar**: Editable Cypher query `v.field`, `Run Cypher` button, preset query chips (`All Graph`, `Actors & Movies`, `Directors`, `Shortest Path`, `Cast Counts`), one-click `Load Movies Sample` loader, live node/rel counters, and dismissible GQL error banner.
+    - **Left Schema Sidebar**: Scrollable clickable Node Label chips (color-coded with live counts), Relationship Type chips, Property Keys, Constraints, and Recent Queries history.
+    - **Center Stage**: Switchable **Graph** (native GPU `ui.canvas.Ctx` force-directed layout with curved Bezier edges, solid directional arrowheads, anti-aliased circular node discs, selection halos, neighbor spotlighting, zoom/fit/step-physics toolbar, and interactive entity chips), **Table**, and **JSON** views.
+    - **Right Property Inspector Drawer**: Inspect selected node/relationship `id`, `elementId`, labels/type, and properties; trigger live in-process `Expand`, `Center`, `Hide`, and per-label color swatches.
 
-> **Pre-Alpha Security Cutline:** Because Blood v0.0.26's native TLS/crypto packages are unaudited, Neo4blood binds plaintext locally (`127.0.0.1`) by default and implements Basic Auth metadata verification while delegating production TLS termination to an external reverse proxy (e.g., Envoy, Caddy, or Nginx). See [sdd/06-deferred-and-cutlines.md](sdd/06-deferred-and-cutlines.md) for full details and deferred JVM-only modules (`lucene9-shaded`, `codegen`, `genai-plugin`, `fabric`, etc.).
+> **Pre-Alpha Security Cutline:** Because Blood v0.0.26's native TLS/crypto packages are unaudited, `neo4blood serve` binds plaintext locally (`127.0.0.1`) by default and implements Basic Auth metadata verification while delegating production TLS termination to an external reverse proxy (e.g., Envoy, Caddy, or Nginx). See [sdd/06-deferred-and-cutlines.md](sdd/06-deferred-and-cutlines.md) for details and deferred JVM-only modules.
 
 ---
 
@@ -38,8 +40,7 @@
 │   └── GRAPH_REPORT.md         # Graphify report (6,422 files, 106,236 nodes, 343,810 edges, 1,912 communities)
 ├── assets/
 │   ├── antlr4/                 # Verbatim upstream Cypher5Lexer.g4 & Cypher5Parser.g4
-│   ├── logging/                # Verbatim upstream Neo4j JSON logging layouts
-│   └── explorer/               # Neo4blood Graph Explorer Web UI (index.html, explorer.css, explorer.js, screenshot.png)
+│   └── logging/                # Verbatim upstream Neo4j JSON logging layouts
 ├── sdd/
 │   ├── 00-overview-and-scope.md
 │   ├── 01-values-schema-config.md
@@ -53,11 +54,12 @@
 │   └── tasks.md                # Completed topological implementation checklist
 ├── fixtures/                   # Sanitized offline golden conformance fixtures
 └── blood/                      # Idiomatic Blood workspace
-    ├── package.blood
-    ├── main.blood              # Composition root (`provide { std.sys.Host }`)
+    ├── package.blood           # Declares `ui`, `ui.app` (native desktop) and `verify` (test_deps)
+    ├── main.blood              # Composition root (`provide { std.sys.Host, ui.WindowHost }`)
     └── src/
         ├── core/               # Pure values, errors, config, schema, graph, Cypher, explorer projection
-        └── adapters/           # WAL, storage, auth, PackStream, Bolt v5, HTTP API, dual TCP server
+        ├── adapters/           # WAL, storage, auth, PackStream, Bolt v5, headless HTTP Query API, TCP server
+        └── ui/                 # Native Blood pkg/ui desktop Graph Explorer (graph_layout, explorer_app, tests)
 ```
 
 ---
@@ -71,6 +73,10 @@
   export PATH="$HOME/.blood/bin:$PATH"
   blood --version
   ```
+- **Native Desktop Window Rendering (`pkg/ui`)**:
+  - **macOS**: Xcode Command Line Tools 16.3+ (native Metal GPU window out of the box)
+  - **Linux**: Vulkan driver + `wgpu-native` v29 + Wayland/XCB/FreeType/HarfBuzz/Fontconfig dev packages (headless tests & CLI/server work without GPU packages)
+  - **Windows**: Clang 16+, Win32/D3D12/DirectWrite (experimental in Blood `0.x`)
 
 ### Build & Run Tests
 
@@ -82,21 +88,13 @@ blood test
 blood build neo4blood.main -o ./neo4blood
 ```
 
-### Launch Server & Graph Explorer UI
+### Launch Native Desktop Graph Explorer
 
 ```bash
-./neo4blood serve \
-  --host 127.0.0.1 \
-  --http-port 7474 \
-  --bolt-port 7687 \
-  --data-dir ./data \
-  --assets-dir ../assets/explorer \
-  --seed-movies
+./neo4blood ui --data-dir ./data --seed-movies
 ```
 
-Then open **http://127.0.0.1:7474/** in your browser to explore the graph visually!
-
-### CLI & HTTP Query API Examples
+### CLI & Headless Server Examples
 
 ```bash
 # Seed the Movies graph and run Cypher directly from CLI
@@ -108,10 +106,8 @@ Then open **http://127.0.0.1:7474/** in your browser to explore the graph visual
 ./neo4blood checkpoint --data-dir ./data
 ./neo4blood status --data-dir ./data
 
-# Query a running server via Neo4j HTTP Query API v2
-curl -s http://127.0.0.1:7474/db/neo4j/query/v2 \
-  -H 'Content-Type: application/json' \
-  -d '{"statement": "MATCH (p:Person)-[:ACTED_IN]->(m:Movie) RETURN p.name AS actor, m.title AS movie LIMIT 5", "includeCounters": true}'
+# Start headless Bolt v5 (:7687) + HTTP Query API v2 (:7474) database server
+./neo4blood serve --host 127.0.0.1 --http-port 7474 --bolt-port 7687 --data-dir ./data
 ```
 
 ---
@@ -122,11 +118,10 @@ curl -s http://127.0.0.1:7474/db/neo4j/query/v2 \
 | :--- | :--- |
 | `blood check` (types, ownership, refinements, effects) | Pass |
 | `blood lint` (static analysis & zero unwired exports) | Pass (0 warnings / 0 errors) |
-| `blood test` (unit, golden, `MemFs` torn-WAL recovery, 3 `std.Tape` property tests, 2 `pkg/verify` proofs) | Pass (26 / 26) |
-| `blood build` (`./neo4blood` 1.1 MB native binary) | Pass |
+| `blood test` (unit, golden, `MemFs` torn-WAL recovery, 3 `std.Tape` property tests, 2 `pkg/verify` proofs, 3 headless `pkg/ui` GPU canvas & 3-pane Scene tests) | Pass (29 / 29) |
+| `blood build` (`./neo4blood` 2.1 MB native binary with `pkg/ui` embedded) | Pass |
 | Live Bolt v5.4 TCP handshake + `HELLO`/`LOGON`/`RUN`/`PULL`/`GOODBYE` | Pass |
-| Live HTTP Query API v2, `tx/commit`, Explorer API & WAL restart durability | Pass |
-| Live Browser E2E of Graph Explorer UI (canvas, Cypher, inspector, Table/JSON) | Pass |
+| Live headless HTTP Query API v2, `tx/commit` & WAL restart durability | Pass |
 
 ---
 

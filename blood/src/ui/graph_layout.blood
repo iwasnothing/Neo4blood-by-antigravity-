@@ -1,0 +1,398 @@
+namespace neo4blood.ui_app
+
+pub const CANVAS_W: f32 = 720.0
+pub const CANVAS_H: f32 = 430.0
+pub const NODE_RADIUS: f32 = 16.0
+
+@derive(Eq, Show)
+pub struct LabelColorEntry {
+    pub label: str,
+    pub rgb: u32,
+}
+
+pub fn palette_rgbs() -> Vec<u32> {
+    [
+        0x38BDF8u32, // Sky
+        0xFB7185u32, // Rose
+        0x10B981u32, // Emerald
+        0xF97316u32, // Coral
+        0xA78BFAu32, // Violet
+        0xFACC15u32, // Amber
+        0x2DD4BFu32, // Teal
+        0xE879F9u32, // Fuchsia
+    ]
+}
+
+pub fn color_for_label(mut colors: Vec<LabelColorEntry>, label: str) -> ui.Color {
+    if label.is_empty() {
+        return ui.Color.from_rgb(0x64748Bu32, 1.0)
+    }
+    for e in colors {
+        if e.label == label {
+            return ui.Color.from_rgb(e.rgb, 1.0)
+        }
+    }
+    let pal = palette_rgbs()
+    let rgb = pal[colors.len() % pal.len()]
+    colors.push(LabelColorEntry { label: label.clone(), rgb: rgb })
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+pub fn lookup_label_color(colors: Vec<LabelColorEntry>, label: str) -> ui.Color {
+    if label.is_empty() {
+        return ui.Color.from_rgb(0x64748Bu32, 1.0)
+    }
+    for e in colors {
+        if e.label == label {
+            return ui.Color.from_rgb(e.rgb, 1.0)
+        }
+    }
+    let pal = palette_rgbs()
+    let hash_acc: u64 = 0
+    for i in 0..label.len() {
+        hash_acc = hash_acc * 31 + label.byte(i).to_u64()
+    }
+    ui.Color.from_rgb(pal[hash_acc % pal.len()], 1.0)
+}
+
+pub fn node_caption(n: neo4blood.core.NodeValue) -> str {
+    let keys: Vec<str> = ["name", "title", "label", "code"]
+    for k in keys {
+        if neo4blood.core.map_lookup(n.props, k) is .Some(v) {
+            return neo4blood.core.value_to_display(v)
+        }
+    }
+    if !n.props.is_empty() {
+        return neo4blood.core.value_to_display(n.props[0].value)
+    }
+    if !n.labels.is_empty() {
+        return "${n.labels[0]} #${n.id}"
+    }
+    "Node #${n.id}"
+}
+
+@derive(Eq, Show)
+pub struct LayoutNode {
+    pub node: neo4blood.core.NodeValue,
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+}
+
+@derive(Eq, Show)
+pub struct GraphLayout {
+    pub nodes: Vec<LayoutNode>,
+    pub rels: Vec<neo4blood.core.RelValue>,
+    pub zoom: f32,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub selected_node_id: Option<i64>,
+    pub selected_rel_id: Option<i64>,
+}
+
+pub fn GraphLayout.empty() -> GraphLayout {
+    GraphLayout {
+        nodes: [],
+        rels: [],
+        zoom: 1.0,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        selected_node_id: .None,
+        selected_rel_id: .None,
+    }
+}
+
+priv fn find_node_index(nodes: Vec<LayoutNode>, id: i64) -> Option<u64> {
+    for i in 0..nodes.len() {
+        if nodes[i].node.id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn GraphLayout.load_graph(
+    mut l: GraphLayout,
+    g: neo4blood.core.ExplorerGraph,
+    replace: bool,
+    mut colors: Vec<LabelColorEntry>,
+) {
+    if replace {
+        l.nodes.clear()
+        l.rels.clear()
+        l.selected_node_id = .None
+        l.selected_rel_id = .None
+    }
+    let total = if g.nodes.is_empty() { 1u64 } else { g.nodes.len() }
+    for idx in 0..g.nodes.len() {
+        let nv = g.nodes[idx].clone()
+        for lbl in nv.labels {
+            let _ = color_for_label(mut colors, lbl)
+        }
+        if find_node_index(l.nodes, nv.id) is .Some(existing_i) {
+            l.nodes[existing_i].node = move nv
+        } else {
+            let angle = std.f32.TAU * idx.to_f32() / total.to_f32()
+            let radius: f32 = 95.0 + (idx % 3).to_f32() * 24.0
+            let x = std.f32.cos(angle) * radius
+            let y = std.f32.sin(angle) * radius
+            l.nodes.push(LayoutNode { node: move nv, x: x, y: y, vx: 0.0, vy: 0.0 })
+        }
+    }
+    for rv in g.rels {
+        let has_s = find_node_index(l.nodes, rv.start_id) is .Some(_)
+        let has_e = find_node_index(l.nodes, rv.end_id) is .Some(_)
+        if !has_s || !has_e { continue }
+        let exists = false
+        for ex in l.rels {
+            if ex.id == rv.id { exists = true; break }
+        }
+        if !exists {
+            l.rels.push(rv.clone())
+        }
+    }
+    l.step_physics(45)
+    l.fit_to_viewport(CANVAS_W, CANVAS_H)
+}
+
+pub fn GraphLayout.step_physics(mut l: GraphLayout, iterations: u64) {
+    let n = l.nodes.len()
+    if n <= 1 { return }
+    let repulsion: f32 = 2400.0
+    let spring_len: f32 = 92.0
+    let spring_k: f32 = 0.025
+    let gravity: f32 = 0.012
+    let damping: f32 = 0.80
+
+    for _ in 0..iterations {
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let dx = l.nodes[j].x - l.nodes[i].x
+                let dy = l.nodes[j].y - l.nodes[i].y
+                let dist = std.f32.hypot(dx, dy)
+                let safe_d = if dist < 8.0 { 8.0 } else { dist }
+                let f = repulsion / (safe_d * safe_d)
+                let ux = if dist < 0.001 { 1.0 } else { dx / dist }
+                let uy = if dist < 0.001 { 0.0 } else { dy / dist }
+                l.nodes[i].vx -= ux * f
+                l.nodes[i].vy -= uy * f
+                l.nodes[j].vx += ux * f
+                l.nodes[j].vy += uy * f
+            }
+        }
+        for r in l.rels {
+            let si_opt = find_node_index(l.nodes, r.start_id)
+            let ei_opt = find_node_index(l.nodes, r.end_id)
+            if si_opt is .Some(si) {
+                if ei_opt is .Some(ei) {
+                    if si == ei { continue }
+                    let dx = l.nodes[ei].x - l.nodes[si].x
+                    let dy = l.nodes[ei].y - l.nodes[si].y
+                    let dist = std.f32.hypot(dx, dy)
+                    let safe_d = if dist < 1.0 { 1.0 } else { dist }
+                    let diff = (safe_d - spring_len) * spring_k
+                    let fx = (dx / safe_d) * diff
+                    let fy = (dy / safe_d) * diff
+                    l.nodes[si].vx += fx
+                    l.nodes[si].vy += fy
+                    l.nodes[ei].vx -= fx
+                    l.nodes[ei].vy -= fy
+                }
+            }
+        }
+        for i in 0..n {
+            l.nodes[i].vx += -l.nodes[i].x * gravity
+            l.nodes[i].vy += -l.nodes[i].y * gravity
+            l.nodes[i].vx *= damping
+            l.nodes[i].vy *= damping
+            let spd = std.f32.hypot(l.nodes[i].vx, l.nodes[i].vy)
+            if spd > 16.0 {
+                l.nodes[i].vx = (l.nodes[i].vx / spd) * 16.0
+                l.nodes[i].vy = (l.nodes[i].vy / spd) * 16.0
+            }
+            l.nodes[i].x += l.nodes[i].vx
+            l.nodes[i].y += l.nodes[i].vy
+        }
+    }
+}
+
+pub fn GraphLayout.fit_to_viewport(mut l: GraphLayout, vw: f32, vh: f32) {
+    if l.nodes.is_empty() {
+        l.zoom = 1.0
+        l.pan_x = 0.0
+        l.pan_y = 0.0
+        return
+    }
+    let min_x = l.nodes[0].x
+    let max_x = l.nodes[0].x
+    let min_y = l.nodes[0].y
+    let max_y = l.nodes[0].y
+    for n in l.nodes {
+        if n.x < min_x { min_x = n.x }
+        if n.x > max_x { max_x = n.x }
+        if n.y < min_y { min_y = n.y }
+        if n.y > max_y { max_y = n.y }
+    }
+    let gw = std.f32.max(max_x - min_x + 90.0, 140.0)
+    let gh = std.f32.max(max_y - min_y + 90.0, 140.0)
+    let sx = vw / gw
+    let sy = vh / gh
+    let z = std.f32.min(std.f32.min(sx, sy), 1.35)
+    l.zoom = std.f32.max(0.35, z)
+    let cx = (min_x + max_x) * 0.5
+    let cy = (min_y + max_y) * 0.5
+    l.pan_x = -cx * l.zoom
+    l.pan_y = -cy * l.zoom
+}
+
+pub fn GraphLayout.focus_node(mut l: GraphLayout, nid: i64) {
+    if find_node_index(l.nodes, nid) is .Some(idx) {
+        l.pan_x = -l.nodes[idx].x * l.zoom
+        l.pan_y = -l.nodes[idx].y * l.zoom
+    }
+}
+
+pub fn GraphLayout.hide_node(mut l: GraphLayout, nid: i64) {
+    let next_n: Vec<LayoutNode> = []
+    for n in l.nodes {
+        if n.node.id != nid { next_n.push(n.clone()) }
+    }
+    let next_r: Vec<neo4blood.core.RelValue> = []
+    for r in l.rels {
+        if r.start_id != nid && r.end_id != nid { next_r.push(r.clone()) }
+    }
+    l.nodes = move next_n
+    l.rels = move next_r
+    if l.selected_node_id == .Some(nid) {
+        l.selected_node_id = .None
+    }
+}
+
+priv fn world_to_canvas(l: GraphLayout, wx: f32, wy: f32, vw: f32, vh: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(vw * 0.5 + l.pan_x + wx * l.zoom, vh * 0.5 + l.pan_y + wy * l.zoom)
+}
+
+priv fn draw_filled_disc(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, ink: ui.Color) {
+    let fill_st = ui.canvas.StrokeStyle { width: radius, ink: ink }
+    ui.canvas.Ctx.ring(mut c, center, radius * 0.5, 0.0, std.f32.TAU, 1.0, fill_st)
+}
+
+pub fn paint_graph_canvas(l: GraphLayout, colors: Vec<LabelColorEntry>, mut c: ui.canvas.Ctx) {
+    let vw = CANVAS_W
+    let vh = CANVAS_H
+
+    // Subtle background coordinate grid
+    let grid_st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0x1E293Bu32, 0.35) }
+    for gx in 1..9u64 {
+        let x = gx.to_f32() * (vw / 9.0)
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, vh), grid_st)
+    }
+    for gy in 1..6u64 {
+        let y = gy.to_f32() * (vh / 6.0)
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(vw, y), grid_st)
+    }
+
+    // Draw relationships as curved quadratic Beziers with solid directional arrowheads
+    for ri in 0..l.rels.len() {
+        let r = l.rels[ri]
+        let si_opt = find_node_index(l.nodes, r.start_id)
+        let ei_opt = find_node_index(l.nodes, r.end_id)
+        if si_opt is .Some(si) {
+            if ei_opt is .Some(ei) {
+                let ps = world_to_canvas(l, l.nodes[si].x, l.nodes[si].y, vw, vh)
+                let pe = world_to_canvas(l, l.nodes[ei].x, l.nodes[ei].y, vw, vh)
+                let dx = pe.x - ps.x
+                let dy = pe.y - ps.y
+                let dist = std.f32.hypot(dx, dy)
+                if dist < 2.0 { continue }
+
+                // Compute slight curve offset for parallel / bidirectional edges
+                let parallel_idx: i64 = 0
+                for prev in 0..ri {
+                    let pr = l.rels[prev]
+                    if (pr.start_id == r.start_id && pr.end_id == r.end_id) || (pr.start_id == r.end_id && pr.end_id == r.start_id) {
+                        parallel_idx += 1
+                    }
+                }
+                let curve: f32 = if parallel_idx == 0 { 0.0 } else { ((parallel_idx % 2) * 2 - 1).to_f32() * 24.0 * ((parallel_idx + 1) / 2).to_f32() }
+                let mid_x = (ps.x + pe.x) * 0.5 - (dy / dist) * curve
+                let mid_y = (ps.y + pe.y) * 0.5 + (dx / dist) * curve
+                let ctrl = ui.canvas.Pt.new(mid_x, mid_y)
+
+                let tx = pe.x - mid_x
+                let ty = pe.y - mid_y
+                let td = std.f32.max(std.f32.hypot(tx, ty), 1.0)
+                let r_scaled = NODE_RADIUS * l.zoom
+                let tip = ui.canvas.Pt.new(pe.x - (tx / td) * (r_scaled + 4.0), pe.y - (ty / td) * (r_scaled + 4.0))
+
+                let is_sel_rel = l.selected_rel_id == .Some(r.id)
+                let touches_sel = match l.selected_node_id {
+                    .Some(sn) => r.start_id == sn || r.end_id == sn
+                    .None => false
+                }
+                let edge_ink = if is_sel_rel {
+                    ui.Color.from_rgb(0x38BDF8u32, 1.0)
+                } else if touches_sel {
+                    ui.Color.from_rgb(0x94A3B8u32, 0.95)
+                } else if l.selected_node_id is .Some(_) {
+                    ui.Color.from_rgb(0x475569u32, 0.30)
+                } else {
+                    ui.Color.from_rgb(0x64748Bu32, 0.80)
+                }
+                let edge_w: f32 = if is_sel_rel { 2.8 } else if touches_sel { 2.0 } else { 1.4 }
+                let est = ui.canvas.StrokeStyle { width: edge_w, ink: edge_ink, caps: ui.CAP_ROUND }
+                ui.canvas.Ctx.quad_bezier(mut c, ps, ctrl, tip, est)
+
+                // Directional arrowhead triangle
+                let ang = std.f32.atan2(tip.y - mid_y, tip.x - mid_x)
+                let alen: f32 = 8.0
+                let a1 = ui.canvas.Pt.new(tip.x - alen * std.f32.cos(ang - 0.42), tip.y - alen * std.f32.sin(ang - 0.42))
+                let a2 = ui.canvas.Pt.new(tip.x - alen * std.f32.cos(ang + 0.42), tip.y - alen * std.f32.sin(ang + 0.42))
+                ui.canvas.Ctx.tri_solid(mut c, tip, a1, a2, edge_ink, 0u32)
+            }
+        }
+    }
+
+    // Draw nodes as filled GPU discs + outer border rings + selection halo
+    let r_draw = std.f32.max(8.0, NODE_RADIUS * l.zoom)
+    for ln in l.nodes {
+        let center = world_to_canvas(l, ln.x, ln.y, vw, vh)
+        let primary = if ln.node.labels.is_empty() { "" } else { ln.node.labels[0] }
+        let base_col = lookup_label_color(colors, primary)
+        let is_sel = l.selected_node_id == .Some(ln.node.id)
+
+        let is_neighbor = is_sel
+        if !is_neighbor {
+            if l.selected_node_id is .Some(sn) {
+                for r in l.rels {
+                    if (r.start_id == sn && r.end_id == ln.node.id) || (r.end_id == sn && r.start_id == ln.node.id) {
+                        is_neighbor = true
+                        break
+                    }
+                }
+            }
+        }
+
+        let fill = if l.selected_node_id is .Some(_) && !is_neighbor {
+            ui.Color.with_alpha(base_col, 0.28)
+        } else {
+            base_col
+        }
+
+        if is_sel {
+            let halo = ui.canvas.StrokeStyle { width: 3.5, ink: ui.Color.from_rgb(0x38BDF8u32, 0.75) }
+            ui.canvas.Ctx.ring(mut c, center, r_draw + 5.0, 0.0, std.f32.TAU, 1.0, halo)
+        }
+
+        draw_filled_disc(mut c, center, r_draw, fill)
+
+        let rim_col = if is_sel {
+            ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+        } else {
+            ui.Color.from_rgb(0x0B1120u32, 0.95)
+        }
+        let rim = ui.canvas.StrokeStyle { width: if is_sel { 2.2 } else { 1.6 }, ink: rim_col }
+        ui.canvas.Ctx.ring(mut c, center, r_draw, 0.0, std.f32.TAU, 1.0, rim)
+    }
+}

@@ -163,18 +163,15 @@ test "TC-MODEL-BOLT-001 pkg/verify proves Bolt v5 state machine safety" {
     let _ = sp.explore(verify.ExploreOptions {})
 }
 
-test "TC-HTTP-001 Query API v2, Tx/Commit, Basic Auth, and Explorer API routes" {
+test "TC-HTTP-001 Query API v2, Tx/Commit, Health, and Basic Auth" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let cfg = neo4blood.core.DbConfig.defaults()
-        cfg.assets_dir = "/assets"
-        std.sys.Fs.make_dir_all("/assets")?
-        std.sys.write_text("/assets/index.html", "<!doctype html><title>Neo4blood Explorer</title>")?
         let db = DatabaseEngine.open("/httpdb", "neo4j")?
 
-        // GET / serves Explorer UI
-        let ui_resp = handle_http_request(HttpRequest { method: "GET", path: "/", auth_header: .None, body: "" }, mut db, cfg)
-        assert ui_resp.status == 200
-        assert ui_resp.body.contains("Neo4blood Explorer")
+        // GET /health
+        let h_resp = handle_http_request(HttpRequest { method: "GET", path: "/health", auth_header: .None, body: "" }, mut db, cfg)
+        assert h_resp.status == 200
+        assert h_resp.body.contains("\"status\":\"ok\"")
 
         // POST /db/neo4j/query/v2
         let q_resp = handle_http_request(
@@ -191,22 +188,20 @@ test "TC-HTTP-001 Query API v2, Tx/Commit, Basic Auth, and Explorer API routes" 
         assert q_resp.body.contains("\"fields\":[\"sum\",\"greeting\"]")
         assert q_resp.body.contains("\"values\":[[3,\"hello\"]]")
 
-        // POST /db/neo4j/explorer/sample + GET schema + POST explorer/query + POST expand
-        let s_resp = handle_http_request(HttpRequest { method: "POST", path: "/db/neo4j/explorer/sample", auth_header: .None, body: "{}" }, mut db, cfg)
-        assert s_resp.status == 200
-        assert s_resp.body.contains("\"The Matrix\"")
-
-        let sch_resp = handle_http_request(HttpRequest { method: "GET", path: "/db/neo4j/explorer/schema", auth_header: .None, body: "" }, mut db, cfg)
-        assert sch_resp.status == 200
-        assert sch_resp.body.contains("\"nodeCount\":15")
-
-        let exp_resp = handle_http_request(
-            HttpRequest { method: "POST", path: "/db/neo4j/explorer/expand", auth_header: .None, body: "{\"nodeId\":0,\"limit\":20}" },
+        // POST /db/neo4j/tx/commit
+        let tx_resp = handle_http_request(
+            HttpRequest {
+                method: "POST",
+                path: "/db/neo4j/tx/commit",
+                auth_header: .None,
+                body: "{\"statements\":[{\"statement\":\"CREATE (:Person {name: 'Alice'}) RETURN 'ok' AS status\"}]}",
+            },
             mut db,
             cfg,
         )
-        assert exp_resp.status == 200
-        assert exp_resp.body.contains("\"relationships\":[")
+        assert tx_resp.status == 200
+        assert tx_resp.body.contains("\"errors\":[]")
+        assert db.store.live_node_count() == 1
 
         // Enforce Basic Auth when enabled
         cfg.auth_enabled = true

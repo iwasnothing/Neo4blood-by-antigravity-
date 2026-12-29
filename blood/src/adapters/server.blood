@@ -127,7 +127,7 @@ pub fn run_dual_server(mut db: DatabaseEngine, cfg: neo4blood.core.DbConfig) nee
         e => fail neo4blood.core.NeoError.storage("Failed to set Bolt non-blocking: $e")
     }
 
-    let _ = try std.sys.Stdio.write_out("Neo4blood 2026.11.0 ready\n  Graph Explorer UI : http://${cfg.bind_host}:$hp/\n  HTTP Query API v2 : http://${cfg.bind_host}:$hp/db/${cfg.default_db}/query/v2\n  Bolt v5 Protocol  : bolt://${cfg.bind_host}:$bp\n  Data Directory    : ${cfg.data_dir}\n")
+    let _ = try std.sys.Stdio.write_out("Neo4blood 2026.11.0 server ready\n  HTTP Query API v2 : http://${cfg.bind_host}:$hp/db/${cfg.default_db}/query/v2\n  Bolt v5 Protocol  : bolt://${cfg.bind_host}:$bp\n  Data Directory    : ${cfg.data_dir}\n  Desktop Explorer  : run 'neo4blood ui --data-dir ${cfg.data_dir}'\n")
 
     let conn_seq: u64 = 0
     while true {
