@@ -1,5 +1,7 @@
 namespace neo4blood.ui_app
 
+pub const ALL_GRAPH_QUERY: str = "MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m"
+
 @derive(Copy, Eq, Show)
 pub enum ViewMode {
     Graph,
@@ -7,14 +9,25 @@ pub enum ViewMode {
     Json,
 }
 
+@derive(Copy, Eq, Show)
+pub enum PickerTab {
+    Nodes,
+    Rels,
+}
+
 @derive(Eq, Show)
 pub enum ExplorerMsg {
     SetQueryText(str),
     RunCurrentQuery,
     RunPreset(str),
-    LoadMoviesSample,
+    RunShortestPathPreset,
+    PreviewMoviesSample,
+    ExitPreviewMode,
+    SeedSampleIntoLiveDb,
     RefreshSchema,
     SwitchView(ViewMode),
+    SwitchPickerTab(PickerTab),
+    SetEntityFilter(str),
     SelectNode(i64),
     SelectRel(i64),
     ClearSelection,
@@ -22,10 +35,17 @@ pub enum ExplorerMsg {
     FocusSelected,
     HideSelected,
     SetLabelColor { label: str, rgb: u32 },
+    CanvasDown { x: f32, y: f32, clicks: u32 },
+    CanvasMove { x: f32, y: f32 },
+    CanvasUp,
+    CanvasWheel { dy: f32 },
     ZoomIn,
     ZoomOut,
     FitGraph,
     StepPhysics,
+    PanHorizLeft,
+    PanHorizRight,
+    PanHorizReset,
     DismissError,
     Quit,
 }
@@ -39,7 +59,10 @@ pub struct LabelCount {
 @derive(Eq, Show)
 pub struct ExplorerState {
     pub db: neo4blood.adapters.DatabaseEngine,
+    pub preview_store: Option<neo4blood.core.GraphStore>,
     pub query_text: str,
+    pub entity_filter: str,
+    pub picker_tab: PickerTab,
     pub view_mode: ViewMode,
     pub layout: GraphLayout,
     pub label_colors: Vec<LabelColorEntry>,
@@ -49,6 +72,8 @@ pub struct ExplorerState {
     pub fields: Vec<str>,
     pub rows: Vec<Vec<neo4blood.core.CypherValue>>,
     pub last_json: str,
+    pub json_lines: Vec<str>,
+    pub horiz_offset: u64,
     pub status_line: str,
     pub error_banner: Option<str>,
     pub history: Vec<str>,
@@ -57,7 +82,10 @@ pub struct ExplorerState {
 pub fn ExplorerState.new(move db: neo4blood.adapters.DatabaseEngine) -> ExplorerState {
     let st = ExplorerState {
         db: move db,
-        query_text: "MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m LIMIT 100",
+        preview_store: .None,
+        query_text: ALL_GRAPH_QUERY,
+        entity_filter: "",
+        picker_tab: .Nodes,
         view_mode: .Graph,
         layout: GraphLayout.empty(),
         label_colors: [],
@@ -67,7 +95,9 @@ pub fn ExplorerState.new(move db: neo4blood.adapters.DatabaseEngine) -> Explorer
         fields: [],
         rows: [],
         last_json: "{}",
-        status_line: "Ready — click Load Movies Sample or Run a Cypher query",
+        json_lines: ["{}"],
+        horiz_offset: 0,
+        status_line: "Ready — run a Cypher query or click Preview Movies Sample",
         error_banner: .None,
         history: [],
     }
@@ -75,11 +105,24 @@ pub fn ExplorerState.new(move db: neo4blood.adapters.DatabaseEngine) -> Explorer
     st
 }
 
+pub fn ExplorerState.is_preview(s: ExplorerState) -> bool {
+    s.preview_store is .Some(_)
+}
+
+priv fn active_store_copy(s: ExplorerState) -> neo4blood.core.GraphStore {
+    if s.preview_store is .Some(ps) {
+        ps.clone()
+    } else {
+        s.db.store.clone()
+    }
+}
+
 pub fn ExplorerState.refresh_schema_state(mut s: ExplorerState) {
+    let store = active_store_copy(s)
     s.label_counts.clear()
     s.rel_type_counts.clear()
     s.prop_keys.clear()
-    for n in s.db.store.nodes {
+    for n in store.nodes {
         if !n.alive { continue }
         for lbl in n.labels {
             let _ = color_for_label(mut s.label_colors, lbl)
@@ -97,7 +140,7 @@ pub fn ExplorerState.refresh_schema_state(mut s: ExplorerState) {
             if !s.prop_keys.contains(p.key) { s.prop_keys.push(p.key.clone()) }
         }
     }
-    for r in s.db.store.rels {
+    for r in store.rels {
         if !r.alive { continue }
         let found = false
         for i in 0..s.rel_type_counts.len() {
@@ -112,6 +155,72 @@ pub fn ExplorerState.refresh_schema_state(mut s: ExplorerState) {
             if !s.prop_keys.contains(p.key) { s.prop_keys.push(p.key.clone()) }
         }
     }
+}
+
+priv fn find_person_by_name(store: neo4blood.core.GraphStore, name: str) -> Option<i64> {
+    for n in store.nodes {
+        if !n.alive { continue }
+        if !n.labels.contains("Person") { continue }
+        if neo4blood.core.map_lookup(n.props, "name") is .Some(.Str(v)) {
+            if v == name { return .Some(n.id) }
+        }
+    }
+    .None
+}
+
+pub fn build_shortest_path_query(store: neo4blood.core.GraphStore) -> str {
+    // 1. Standard Neo4j public Movies dataset (171/253) iconic demo: Tom Hanks <-> Keanu Reeves
+    if find_person_by_name(store, "Tom Hanks") is .Some(aid) {
+        if find_person_by_name(store, "Keanu Reeves") is .Some(bid) {
+            if store.shortest_path_bfs(aid, bid, .Both, [], 6) is .Some(_) {
+                return "MATCH p = shortestPath((a:Person {name: 'Tom Hanks'})-[*..6]-(b:Person {name: 'Keanu Reeves'})) RETURN p"
+            }
+        }
+    }
+    // 2. Shared Movies actors: Keanu Reeves <-> Hugo Weaving (exists in both public & sample datasets)
+    if find_person_by_name(store, "Keanu Reeves") is .Some(aid) {
+        if find_person_by_name(store, "Hugo Weaving") is .Some(bid) {
+            if store.shortest_path_bfs(aid, bid, .Both, [], 6) is .Some(_) {
+                return "MATCH p = shortestPath((a:Person {name: 'Keanu Reeves'})-[*..6]-(b:Person {name: 'Hugo Weaving'})) RETURN p"
+            }
+        }
+    }
+    // 3. Fallback: pick two actually connected live nodes in whatever graph is loaded (preferring >= 2 hops)
+    let live_ids: Vec<i64> = []
+    for n in store.nodes {
+        if n.alive { live_ids.push(n.id) }
+    }
+    if live_ids.len() >= 2 {
+        let best_pair: Option<(i64, i64)> = .None
+        let cap = if live_ids.len() > 24 { 24u64 } else { live_ids.len() }
+        for i in 0..cap {
+            let sid = live_ids[i]
+            for j in (i + 1)..cap {
+                let eid = live_ids[j]
+                if store.shortest_path_bfs(sid, eid, .Both, [], 6) is .Some(pv) {
+                    if pv.rels.len() >= 2 {
+                        return "MATCH p = shortestPath((a)-[*..6]-(b)) WHERE id(a) = $sid AND id(b) = $eid RETURN p"
+                    }
+                    if best_pair is .None {
+                        best_pair = .Some((sid, eid))
+                    }
+                }
+            }
+        }
+        if best_pair is .Some(pr) {
+            return "MATCH p = shortestPath((a)-[*..6]-(b)) WHERE id(a) = ${pr.0} AND id(b) = ${pr.1} RETURN p"
+        }
+        return "MATCH p = shortestPath((a)-[*..6]-(b)) WHERE id(a) = ${live_ids[0]} AND id(b) = ${live_ids[1]} RETURN p"
+    }
+    "MATCH p = shortestPath((a:Person)-[*..6]-(b:Person)) WHERE id(a) <> id(b) RETURN p LIMIT 1"
+}
+
+priv fn build_in_memory_movies_preview() -> neo4blood.core.GraphStore {
+    let g = neo4blood.core.GraphStore.new()
+    for stmt in neo4blood.core.sample_movies_statements() {
+        let _ = try neo4blood.core.execute_cypher(mut g, stmt, [])
+    }
+    g
 }
 
 priv fn push_history(mut s: ExplorerState, stmt: str) {
@@ -139,7 +248,50 @@ priv fn format_query_json(res: neo4blood.core.QueryResult, eg: neo4blood.core.Ex
         rows_j.push("]")
     }
     rows_j.push("]")
-    "{\"fields\":$fields_j,\"rows\":$rows_j,\"graph\":${eg.to_json()},\"counters\":${res.counters.to_json()}}"
+    let raw = "{\"fields\":$fields_j,\"rows\":$rows_j,\"graph\":${eg.to_json()},\"counters\":${res.counters.to_json()}}"
+    std.json.format_pretty(raw) catch { std.json.Bad { .. } => raw }
+}
+
+priv fn format_cell_compact(v: neo4blood.core.CypherValue) -> str {
+    match v {
+        .Node(n) => {
+            let lbls = if n.labels.is_empty() { "" } else { ":${std.text.join(n.labels, ":")}" }
+            let cap = node_caption(n)
+            "($lbls #${n.id} \"$cap\")"
+        }
+        .Rel(r) => "[:${r.rel_type} #${r.start_id}->#${r.end_id}]"
+        .Path(p) => {
+            let hops = p.rels.len()
+            let parts: Vec<str> = []
+            for n in p.nodes { parts.push(node_caption(n)) }
+            let chain = std.text.join(parts, " -> ")
+            "Path($hops hops: $chain)"
+        }
+        _ => neo4blood.core.value_to_display(v)
+    }
+}
+
+priv fn slice_horizontal_window(s: str, offset: u64, max_chars: u64) -> str {
+    // Operate safely on UTF-8 char boundaries
+    let total_chars: u64 = 0
+    let byte_start: u64 = s.len()
+    let byte_end: u64 = s.len()
+    let pos: u64 = 0
+    let target_end = offset + max_chars
+    while pos < s.len() {
+        if total_chars == offset { byte_start = pos }
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        total_chars += 1
+        if total_chars == target_end { byte_end = pos }
+    }
+    if offset >= total_chars || byte_start >= s.len() {
+        return ""
+    }
+    let out = if offset > 0 { "…" } else { "" }
+    out.push(s[byte_start..byte_end])
+    if target_end < total_chars { out.push("…") }
+    out
 }
 
 pub fn ExplorerState.run_cypher(mut s: ExplorerState, stmt: str) needs { std.sys.Fs, std.sys.Clock } {
@@ -147,8 +299,18 @@ pub fn ExplorerState.run_cypher(mut s: ExplorerState, stmt: str) needs { std.sys
     if clean.is_empty() { return }
     s.query_text = clean.clone()
     s.error_banner = .None
+    s.horiz_offset = 0
     let t0 = std.sys.Clock.now()
-    let qres = try s.db.execute_autocommit(clean, [])
+    let qres = if s.preview_store is .Some(ps) {
+        let working = ps.clone()
+        let r = try neo4blood.core.execute_cypher(mut working, clean, [])
+        if r is .Ok(_) {
+            s.preview_store = .Some(working)
+        }
+        r
+    } else {
+        try s.db.execute_autocommit(clean, [])
+    }
     let ms = (std.sys.Clock.now() - t0) / 1_000_000
     match qres {
         .Err(e) => {
@@ -157,16 +319,19 @@ pub fn ExplorerState.run_cypher(mut s: ExplorerState, stmt: str) needs { std.sys
         }
         .Ok(res) => {
             push_history(mut s, clean)
-            let eg = neo4blood.core.extract_explorer_graph(s.db.store, res, true)
+            let store = active_store_copy(s)
+            let eg = neo4blood.core.extract_explorer_graph(store, res, true)
             s.fields = res.fields.clone()
             s.rows = res.rows.clone()
             s.last_json = format_query_json(res, eg)
+            s.json_lines = s.last_json.lines()
             s.layout.load_graph(eg, true, mut s.label_colors)
             s.refresh_schema_state()
             let nc = s.layout.nodes.len()
             let rc = s.layout.rels.len()
             let rowc = s.rows.len()
-            s.status_line = "$nc nodes · $rc rels · $rowc rows · ${ms} ms"
+            let mode_tag = if s.is_preview() { "[PREVIEW] " } else { "" }
+            s.status_line = "$mode_tag$nc nodes · $rc rels · $rowc rows · ${ms} ms"
             if nc == 0 && rowc > 0 {
                 s.view_mode = .Table
             } else if nc > 0 {
@@ -188,14 +353,40 @@ pub fn explorer_on(mut s: ExplorerState, move msg: ExplorerMsg, mut cmds: ui.Cmd
         .RunPreset(q) => {
             s.run_cypher(q)
         }
-        .LoadMoviesSample => {
+        .RunShortestPathPreset => {
+            let store = active_store_copy(s)
+            let sp_q = build_shortest_path_query(store)
+            s.run_cypher(sp_q)
+        }
+        .PreviewMoviesSample => {
+            // Non-destructive in-memory preview: NEVER mutates s.db on disk!
+            s.error_banner = .None
+            let sample = build_in_memory_movies_preview()
+            s.preview_store = .Some(move sample)
+            s.run_cypher(ALL_GRAPH_QUERY)
+        }
+        .ExitPreviewMode => {
+            s.preview_store = .None
+            s.error_banner = .None
+            s.refresh_schema_state()
+            if s.db.store.live_node_count() > 0 {
+                s.run_cypher(ALL_GRAPH_QUERY)
+            } else {
+                s.layout = GraphLayout.empty()
+                s.fields.clear()
+                s.rows.clear()
+                s.last_json = "{}"
+                s.json_lines = ["{}"]
+                s.status_line = "Returned to live DB (empty)"
+            }
+        }
+        .SeedSampleIntoLiveDb => {
+            s.preview_store = .None
             s.error_banner = .None
             let seed_res = try s.db.seed_movies()
             match seed_res {
                 .Err(e) => s.error_banner = .Some("${e.code} (${e.gql_status}): ${e.message}")
-                .Ok(_) => {
-                    s.run_cypher("MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m LIMIT 100")
-                }
+                .Ok(_) => s.run_cypher(ALL_GRAPH_QUERY)
             }
         }
         .RefreshSchema => {
@@ -203,6 +394,13 @@ pub fn explorer_on(mut s: ExplorerState, move msg: ExplorerMsg, mut cmds: ui.Cmd
         }
         .SwitchView(vm) => {
             s.view_mode = vm
+            s.horiz_offset = 0
+        }
+        .SwitchPickerTab(pt) => {
+            s.picker_tab = pt
+        }
+        .SetEntityFilter(f) => {
+            s.entity_filter = move f
         }
         .SelectNode(nid) => {
             s.layout.selected_node_id = .Some(nid)
@@ -218,7 +416,8 @@ pub fn explorer_on(mut s: ExplorerState, move msg: ExplorerMsg, mut cmds: ui.Cmd
         }
         .ExpandSelected => {
             if s.layout.selected_node_id is .Some(nid) {
-                let eg = neo4blood.core.expand_node_graph(s.db.store, nid, 50)
+                let store = active_store_copy(s)
+                let eg = neo4blood.core.expand_node_graph(store, nid, 100)
                 let before_n = s.layout.nodes.len()
                 let before_r = s.layout.rels.len()
                 s.layout.load_graph(eg, false, mut s.label_colors)
@@ -251,17 +450,73 @@ pub fn explorer_on(mut s: ExplorerState, move msg: ExplorerMsg, mut cmds: ui.Cmd
                 s.label_colors.push(LabelColorEntry { label: label, rgb: rgb })
             }
         }
+        .CanvasDown { x, y, clicks } => {
+            s.layout.last_ptr_x = x
+            s.layout.last_ptr_y = y
+            if s.layout.hit_test_node(x, y, CANVAS_W, CANVAS_H) is .Some(nid) {
+                s.layout.selected_node_id = .Some(nid)
+                s.layout.selected_rel_id = .None
+                s.layout.drag_node_id = .Some(nid)
+                s.layout.panning = false
+                if clicks >= 2 {
+                    let store = active_store_copy(s)
+                    let eg = neo4blood.core.expand_node_graph(store, nid, 100)
+                    s.layout.load_graph(eg, false, mut s.label_colors)
+                    s.layout.selected_node_id = .Some(nid)
+                }
+            } else if s.layout.hit_test_rel(x, y, CANVAS_W, CANVAS_H) is .Some(rid) {
+                s.layout.selected_rel_id = .Some(rid)
+                s.layout.selected_node_id = .None
+                s.layout.drag_node_id = .None
+                s.layout.panning = false
+            } else {
+                s.layout.selected_node_id = .None
+                s.layout.selected_rel_id = .None
+                s.layout.drag_node_id = .None
+                s.layout.panning = true
+            }
+        }
+        .CanvasMove { x, y } => {
+            if s.layout.drag_node_id is .Some(nid) {
+                s.layout.move_node_to_screen(nid, x, y, CANVAS_W, CANVAS_H)
+            } else if s.layout.panning {
+                s.layout.pan_x += x - s.layout.last_ptr_x
+                s.layout.pan_y += y - s.layout.last_ptr_y
+            }
+            s.layout.last_ptr_x = x
+            s.layout.last_ptr_y = y
+        }
+        .CanvasUp => {
+            s.layout.drag_node_id = .None
+            s.layout.panning = false
+        }
+        .CanvasWheel { dy } => {
+            if dy < 0.0 {
+                s.layout.zoom = std.f32.min(3.5, s.layout.zoom * 1.12)
+            } else if dy > 0.0 {
+                s.layout.zoom = std.f32.max(0.20, s.layout.zoom * 0.89)
+            }
+        }
         .ZoomIn => {
-            s.layout.zoom = std.f32.min(3.0, s.layout.zoom * 1.2)
+            s.layout.zoom = std.f32.min(3.5, s.layout.zoom * 1.2)
         }
         .ZoomOut => {
-            s.layout.zoom = std.f32.max(0.25, s.layout.zoom * 0.82)
+            s.layout.zoom = std.f32.max(0.20, s.layout.zoom * 0.82)
         }
         .FitGraph => {
             s.layout.fit_to_viewport(CANVAS_W, CANVAS_H)
         }
         .StepPhysics => {
-            s.layout.step_physics(25)
+            s.layout.step_physics(20)
+        }
+        .PanHorizLeft => {
+            s.horiz_offset = if s.horiz_offset >= 24 { s.horiz_offset - 24 } else { 0 }
+        }
+        .PanHorizRight => {
+            s.horiz_offset += 24
+        }
+        .PanHorizReset => {
+            s.horiz_offset = 0
         }
         .DismissError => {
             s.error_banner = .None
@@ -273,6 +528,7 @@ pub fn explorer_on(mut s: ExplorerState, move msg: ExplorerMsg, mut cmds: ui.Cmd
 }
 
 priv fn draw_sidebar(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
+    let store = active_store_copy(s)
     let panel_st = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x111827u32, 1.0)),
         border: .Some(ui.Color.from_rgb(0x273449u32, 1.0)),
@@ -326,7 +582,7 @@ priv fn draw_sidebar(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
                     color: .Some(col),
                     font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
                 })
-                let q = "MATCH (n:`${lc.name}`) OPTIONAL MATCH (n)-[r]-(m) RETURN n, r, m LIMIT 50"
+                let q = "MATCH (n:`${lc.name}`) OPTIONAL MATCH (n)-[r]-(m) RETURN n, r, m"
                 v.button_styled("lbl_$i", "${lc.name} (${lc.count})", btn_st, .RunPreset(q))
             }
         }
@@ -337,7 +593,7 @@ priv fn draw_sidebar(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
         } else {
             for i in 0..s.rel_type_counts.len() {
                 let rc = s.rel_type_counts[i]
-                let q = "MATCH (a)-[r:`${rc.name}`]->(b) RETURN a, r, b LIMIT 50"
+                let q = "MATCH (a)-[r:`${rc.name}`]->(b) RETURN a, r, b"
                 v.button_styled("rel_$i", ":${rc.name} (${rc.count})", chip_rel_st, .RunPreset(q))
             }
         }
@@ -351,11 +607,11 @@ priv fn draw_sidebar(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
         }
 
         v.text("h_cons", "CONSTRAINTS", heading_st)
-        if s.db.store.schema.constraints.is_empty() {
+        if store.schema.constraints.is_empty() {
             v.text("no_cons", "None", muted_st)
         } else {
-            for i in 0..s.db.store.schema.constraints.len() {
-                let con = s.db.store.schema.constraints[i]
+            for i in 0..store.schema.constraints.len() {
+                let con = store.schema.constraints[i]
                 v.text("con_$i", "${con.name} (${con.entity_token}.${con.property_key})", item_st)
             }
         }
@@ -366,7 +622,7 @@ priv fn draw_sidebar(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
         } else {
             for i in 0..s.history.len() {
                 let hq = s.history[i]
-                let short = if hq.len() > 28 { "${hq[0..28]}..." } else { hq.clone() }
+                let short = slice_horizontal_window(hq, 0, 28)
                 v.button_styled("hist_$i", short, item_st, .RunPreset(hq.clone()))
             }
         }
@@ -494,7 +750,7 @@ priv fn draw_inspector(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
             let nc = s.layout.nodes.len()
             let rc = s.layout.rels.len()
             v.text("ins_ov", "Showing $nc nodes and $rc relationships on native GPU canvas.", body_st)
-            v.text("ins_tip", "Select any node or relationship chip below the canvas to inspect properties, customize label colors, or expand neighbors.", body_st)
+            v.text("ins_tip", "Click any node or edge directly on the canvas (double-click node to expand, drag to move/pan, scroll to zoom) or select from the full searchable entity grid below.", body_st)
         }
     }
 }
@@ -527,9 +783,38 @@ priv fn draw_center_stage(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
         border_w: 1.0,
         radius: 8.0,
     })
+    let filter_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x090E1Au32, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x334155u32, 1.0)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        color: .Some(ui.Color.from_rgb(0xE2E8F0u32, 1.0)),
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
+    })
+    let row_even_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x0F172Au32, 1.0)),
+        pad: ui.Insets.xy(8.0, 5.0),
+        color: .Some(ui.Color.from_rgb(0xE2E8F0u32, 1.0)),
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
+    })
+    let row_odd_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x131D33u32, 1.0)),
+        pad: ui.Insets.xy(8.0, 5.0),
+        color: .Some(ui.Color.from_rgb(0xE2E8F0u32, 1.0)),
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
+    })
+    let tbl_hdr_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x1E293Bu32, 1.0)),
+        border: .Some(ui.Color.from_rgb(0x38BDF8u32, 0.5)),
+        border_w: 1.0,
+        pad: ui.Insets.xy(8.0, 6.0),
+        color: .Some(ui.Color.from_rgb(0x38BDF8u32, 1.0)),
+        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+    })
     let mono_st = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0xE2E8F0u32, 1.0)),
-        font: ui.Font.sized(12.0, ui.FACE_MONO),
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
     })
     let muted_st = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0x94A3B8u32, 1.0)),
@@ -537,43 +822,85 @@ priv fn draw_center_stage(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
     })
 
     v.col("stage", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: stage_st }) { mut v =>
-        // View Switcher Tabs + Canvas Controls
+        // View Switcher Tabs + Status
         v.row("tabs_bar", ui.Box { gap: 6.0, align: .Center }) { mut v =>
             v.button_styled("tab_graph", "Graph", if s.view_mode == .Graph { tab_active } else { tab_idle }, .SwitchView(.Graph))
-            v.button_styled("tab_table", "Table", if s.view_mode == .Table { tab_active } else { tab_idle }, .SwitchView(.Table))
+            v.button_styled("tab_table", "Table (${s.rows.len()})", if s.view_mode == .Table { tab_active } else { tab_idle }, .SwitchView(.Table))
             v.button_styled("tab_json", "JSON", if s.view_mode == .Json { tab_active } else { tab_idle }, .SwitchView(.Json))
             v.text("status_txt", s.status_line, muted_st)
         }
 
         match s.view_mode {
             .Graph => {
-                // Native GPU Vector Graph Canvas
-                v.canvas_static_styled(
-                    "graph_canvas",
-                    ui.Size { w: CANVAS_W, h: CANVAS_H },
-                    canvas_frame,
-                    |mut c| { paint_graph_canvas(s.layout, s.label_colors, mut c) },
-                )
+                // Single-layer fast path for small graphs, multi-layer batched GPU canvas for large graphs (171+ nodes / 253+ rels with 0 drops!)
+                v.stack("canvas_box", ui.Box { w: .Fixed { pt: CANVAS_W }, h: .Fixed { pt: CANVAS_H }, style: canvas_frame }) { mut v =>
+                    let total_rels = s.layout.rels.len()
+                    let total_nodes = s.layout.nodes.len()
+                    if total_rels <= 80 && total_nodes <= 70 {
+                        v.canvas_static("layer_all", ui.Size { w: CANVAS_W, h: CANVAS_H }, |mut c| { paint_graph_canvas(s.layout, s.label_colors, mut c) })
+                    } else {
+                        v.canvas_static("layer_grid", ui.Size { w: CANVAS_W, h: CANVAS_H }, |mut c| { paint_grid_layer(mut c) })
 
-                // Canvas Toolbar
-                v.row("canvas_tools", ui.Box { gap: 6.0 }) { mut v =>
+                        let e_batches = if total_rels == 0 { 0u64 } else { (total_rels + EDGE_BATCH_SIZE - 1) / EDGE_BATCH_SIZE }
+                        for bi in 0..e_batches {
+                            let lo = bi * EDGE_BATCH_SIZE
+                            let hi = lo + EDGE_BATCH_SIZE
+                            v.canvas_static("layer_e_$bi", ui.Size { w: CANVAS_W, h: CANVAS_H }, |mut c| { paint_edges_batch(s.layout, lo, hi, mut c) })
+                        }
+
+                        let n_batches = if total_nodes == 0 { 0u64 } else { (total_nodes + NODE_BATCH_SIZE - 1) / NODE_BATCH_SIZE }
+                        for bi in 0..n_batches {
+                            let lo = bi * NODE_BATCH_SIZE
+                            let hi = lo + NODE_BATCH_SIZE
+                            v.canvas_static("layer_n_$bi", ui.Size { w: CANVAS_W, h: CANVAS_H }, |mut c| { paint_nodes_batch(s.layout, s.label_colors, lo, hi, mut c) })
+                        }
+                    }
+                }
+                v.on_input(|move ev| {
+                    match ev.kind {
+                        .Down { button: .Left, clicks } => ui.Reply.Send(ExplorerMsg.CanvasDown { x: ev.x, y: ev.y, clicks: clicks })
+                        .Move => ui.Reply.Send(ExplorerMsg.CanvasMove { x: ev.x, y: ev.y })
+                        .Up { button: .Left } => ui.Reply.Send(ExplorerMsg.CanvasUp)
+                        .Cancel => ui.Reply.Send(ExplorerMsg.CanvasUp)
+                        .Wheel { dy, .. } => ui.Reply.Send(ExplorerMsg.CanvasWheel { dy: dy })
+                        _ => ui.Reply.Pass
+                    }
+                })
+
+                // Canvas Toolbar + Entity Filter
+                v.row("canvas_tools", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                     v.button_styled("t_zin", "Zoom +", tab_idle, .ZoomIn)
                     v.button_styled("t_zout", "Zoom -", tab_idle, .ZoomOut)
-                    v.button_styled("t_fit", "Fit View", tab_idle, .FitGraph)
-                    v.button_styled("t_phys", "Step Physics", tab_idle, .StepPhysics)
-                    v.button_styled("t_clr", "Clear Selection", tab_idle, .ClearSelection)
+                    v.button_styled("t_fit", "Fit", tab_idle, .FitGraph)
+                    v.button_styled("t_phys", "Physics", tab_idle, .StepPhysics)
+                    v.button_styled("t_clr", "Clear", tab_idle, .ClearSelection)
+                    v.button_styled("pt_nodes", "Nodes (${s.layout.nodes.len()})", if s.picker_tab == .Nodes { tab_active } else { tab_idle }, .SwitchPickerTab(.Nodes))
+                    v.button_styled("pt_rels", "Rels (${s.layout.rels.len()})", if s.picker_tab == .Rels { tab_active } else { tab_idle }, .SwitchPickerTab(.Rels))
+                    v.field(
+                        "entity_filter",
+                        "Filter...",
+                        s.entity_filter,
+                        ui.FieldSpec { w: .Fill, h: .Fixed { pt: 28.0 }, style: filter_st },
+                        |move txt| { ExplorerMsg.SetEntityFilter(move txt) },
+                    )
                 }
 
-                // Interactive Node & Relationship Picker Strip (click any node/edge to inspect & highlight)
+                // Full Scrollable, Searchable Entity Grid (ZERO 16/12 cap — every node & rel selectable!)
+                let flt = neo4blood.core.ascii_lower(s.entity_filter.trim())
                 v.scroll("entity_strip", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
                     if s.layout.nodes.is_empty() {
-                        v.text("empty_g", "Graph canvas is empty — click 'Load Movies Sample' or run a Cypher query.", muted_st)
-                    } else {
-                        v.row("node_chips_row", ui.Box { gap: 5.0 }) { mut v =>
-                            let max_show = if s.layout.nodes.len() > 16 { 16u64 } else { s.layout.nodes.len() }
-                            for i in 0..max_show {
+                        v.text("empty_g", "Graph canvas is empty — run a Cypher query or click 'Preview Movies Sample'.", muted_st)
+                    } else if s.picker_tab == .Nodes {
+                        let grid_cols: [ui.GridTrack; 4] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+                        v.grid("nodes_grid", ui.Box { w: .Fill, gap: 5.0 }, grid_cols) { mut v =>
+                            for i in 0..s.layout.nodes.len() {
                                 let nv = s.layout.nodes[i].node
+                                let cap = node_caption(nv)
                                 let primary = if nv.labels.is_empty() { "" } else { nv.labels[0] }
+                                if !flt.is_empty() {
+                                    let hay = neo4blood.core.ascii_lower("$cap $primary #${nv.id}")
+                                    if !hay.contains(flt) { continue }
+                                }
                                 let col = lookup_label_color(s.label_colors, primary)
                                 let is_sel = s.layout.selected_node_id == .Some(nv.id)
                                 let nst = v.style(ui.Style {
@@ -581,47 +908,85 @@ priv fn draw_center_stage(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
                                     hover_bg: .Some(ui.Color.with_alpha(col, 0.34)),
                                     border: .Some(if is_sel { ui.Color.from_rgb(0xFFFFFFu32, 1.0) } else { col }),
                                     border_w: 1.0,
-                                    radius: 10.0,
-                                    pad: ui.Insets.xy(8.0, 3.0),
+                                    radius: 8.0,
+                                    pad: ui.Insets.xy(7.0, 4.0),
                                     color: .Some(if is_sel { ui.Color.from_rgb(0xFFFFFFu32, 1.0) } else { col }),
                                     font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
                                 })
-                                v.button_styled("nchip_$i", node_caption(nv), nst, .SelectNode(nv.id))
+                                let disp = slice_horizontal_window(cap, 0, 20)
+                                v.button_styled("nchip_${nv.id}", disp, nst, .SelectNode(nv.id))
                             }
                         }
-                        if !s.layout.rels.is_empty() {
-                            v.row("rel_chips_row", ui.Box { gap: 5.0 }) { mut v =>
-                                let max_r = if s.layout.rels.len() > 12 { 12u64 } else { s.layout.rels.len() }
-                                for i in 0..max_r {
-                                    let rv = s.layout.rels[i]
-                                    let is_sel = s.layout.selected_rel_id == .Some(rv.id)
-                                    let rst = if is_sel { tab_active } else { tab_idle }
-                                    v.button_styled("rchip_$i", "#${rv.start_id}-[:${rv.rel_type}]->#${rv.end_id}", rst, .SelectRel(rv.id))
+                    } else {
+                        let grid_cols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]
+                        v.grid("rels_grid", ui.Box { w: .Fill, gap: 5.0 }, grid_cols) { mut v =>
+                            for i in 0..s.layout.rels.len() {
+                                let rv = s.layout.rels[i]
+                                let label_txt = "#${rv.start_id}-[:${rv.rel_type}]->#${rv.end_id}"
+                                if !flt.is_empty() {
+                                    let hay = neo4blood.core.ascii_lower(label_txt)
+                                    if !hay.contains(flt) { continue }
                                 }
+                                let is_sel = s.layout.selected_rel_id == .Some(rv.id)
+                                let rst = if is_sel { tab_active } else { tab_idle }
+                                v.button_styled("rchip_${rv.id}", label_txt, rst, .SelectRel(rv.id))
                             }
                         }
                     }
                 }
             }
             .Table => {
-                v.scroll("table_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                // Horizontal pan toolbar so wide table cells never truncate or break awkwardly
+                v.row("tbl_nav", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.button_styled("tbl_l", "◀ Pan Left", tab_idle, .PanHorizLeft)
+                    v.button_styled("tbl_r", "Pan Right ▶", tab_idle, .PanHorizRight)
+                    v.button_styled("tbl_0", "Reset Pan", tab_idle, .PanHorizReset)
+                    v.text("tbl_off", "Horizontal offset: ${s.horiz_offset} chars · ${s.rows.len()} rows", muted_st)
+                }
+                v.scroll("table_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
                     if s.fields.is_empty() {
                         v.text("tbl_empty", "No tabular columns returned.", muted_st)
                     } else {
-                        let hdr = std.text.join(s.fields, "  |  ")
-                        v.text("tbl_hdr", hdr, tab_active)
+                        let col_count = s.fields.len()
+                        let col_max: u64 = if col_count <= 1 { 88 } else if col_count == 2 { 44 } else if col_count == 3 { 30 } else { 22 }
+                        let tracks: Vec<ui.GridTrack> = []
+                        for _ in 0..col_count { tracks.push(.Fr { n: 1.0 }) }
+                        v.grid("tbl_hdr_grid", ui.Box { w: .Fill, gap: 2.0 }, tracks.view_of()) { mut v =>
+                            for fi in 0..col_count {
+                                v.text("th_$fi", s.fields[fi], tbl_hdr_st)
+                            }
+                        }
                         for ri in 0..s.rows.len() {
-                            let cells: Vec<str> = []
-                            for c in s.rows[ri] { cells.push(neo4blood.core.value_to_display(c)) }
-                            let line = std.text.join(cells, "  |  ")
-                            v.text("tbl_r_$ri", line, mono_st)
+                            let rst = if (ri % 2) == 0 { row_even_st } else { row_odd_st }
+                            v.grid("tbl_r_$ri", ui.Box { w: .Fill, gap: 2.0 }, tracks.view_of()) { mut v =>
+                                for ci in 0..s.rows[ri].len() {
+                                    let full_cell = format_cell_compact(s.rows[ri][ci])
+                                    let win = slice_horizontal_window(full_cell, s.horiz_offset, col_max)
+                                    v.text("tc_${ri}_${ci}", if win.is_empty() { " " } else { win }, rst)
+                                }
+                            }
                         }
                     }
                 }
             }
             .Json => {
-                v.scroll("json_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-                    v.text("json_out", s.last_json, mono_st)
+                // Pretty-printed line-by-line JSON with horizontal pan controls
+                v.row("json_nav", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    v.button_styled("json_l", "◀ Pan Left", tab_idle, .PanHorizLeft)
+                    v.button_styled("json_r", "Pan Right ▶", tab_idle, .PanHorizRight)
+                    v.button_styled("json_0", "Reset Pan", tab_idle, .PanHorizReset)
+                    v.text("json_off", "Horizontal offset: ${s.horiz_offset} chars · ${s.json_lines.len()} lines", muted_st)
+                }
+                v.scroll("json_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: canvas_frame }) { mut v =>
+                    let line_cap = if s.json_lines.len() > 400 { 400u64 } else { s.json_lines.len() }
+                    for li in 0..line_cap {
+                        let win = slice_horizontal_window(s.json_lines[li], s.horiz_offset, 86)
+                        let line_num = li + 1
+                        v.text("jl_$li", "$line_num | $win", mono_st)
+                    }
+                    if s.json_lines.len() > 400 {
+                        v.text("jl_more", "... (${s.json_lines.len() - 400} more lines; narrow your query to inspect)", muted_st)
+                    }
                 }
             }
         }
@@ -629,6 +994,7 @@ priv fn draw_center_stage(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
 }
 
 pub fn explorer_draw(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
+    let store = active_store_copy(s)
     let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0B1120u32, 1.0)) })
     let topbar_st = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x111827u32, 1.0)),
@@ -638,7 +1004,7 @@ pub fn explorer_draw(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
     })
     let brand_st = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0xF8FAFCu32, 1.0)),
-        font: ui.Font.sized(16.0, ui.FACE_BOLD),
+        font: ui.Font.sized(15.5, ui.FACE_BOLD),
     })
     let pill_st = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x1E293Bu32, 1.0)),
@@ -648,6 +1014,15 @@ pub fn explorer_draw(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
         pad: ui.Insets.xy(9.0, 3.0),
         color: .Some(ui.Color.from_rgb(0x34D399u32, 1.0)),
         font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD),
+    })
+    let preview_banner_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0xF59E0Bu32, 0.20)),
+        border: .Some(ui.Color.from_rgb(0xF59E0Bu32, 0.70)),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 5.0),
+        color: .Some(ui.Color.from_rgb(0xFDE68Au32, 1.0)),
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
     })
     let run_btn = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(0x0284C7u32, 1.0)),
@@ -700,13 +1075,24 @@ pub fn explorer_draw(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
         // Top Header + Cypher Editor Bar
         v.col("topbar", ui.Box { gap: 8.0, style: topbar_st }) { mut v =>
             v.row("brand_row", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                v.text("brand", "Neo4blood Explorer (Native Blood Desktop)", brand_st)
-                let db_nc = s.db.store.live_node_count()
-                let db_rc = s.db.store.live_rel_count()
-                v.text("db_pill", "db: ${s.db.db_name} · $db_nc nodes · $db_rc rels", pill_st)
-                v.button_styled("btn_sample", "Load Movies Sample", sample_btn, .LoadMoviesSample)
+                v.text("brand", "Neo4blood Explorer", brand_st)
+                let db_nc = store.live_node_count()
+                let db_rc = store.live_rel_count()
+                let scope_lbl = if s.is_preview() { "PREVIEW" } else { s.db.db_name.clone() }
+                v.text("db_pill", "$scope_lbl · $db_nc nodes · $db_rc rels", pill_st)
+                if s.is_preview() {
+                    v.button_styled("btn_exit_prev", "Return to Live DB", run_btn, .ExitPreviewMode)
+                    v.button_styled("btn_seed_db", "Write Sample to DB", preset_btn, .SeedSampleIntoLiveDb)
+                } else {
+                    v.button_styled("btn_sample", "Preview Movies Sample", sample_btn, .PreviewMoviesSample)
+                }
                 v.button_styled("btn_refresh", "Refresh", preset_btn, .RefreshSchema)
                 v.button_styled("btn_quit", "Quit", preset_btn, .Quit)
+            }
+            if s.is_preview() {
+                v.row("prev_row", ui.Box { gap: 8.0, align: .Center, style: preview_banner_st }) { mut v =>
+                    v.text("prev_txt", "PREVIEW MODE: Showing in-memory Movies sample — your live database (${s.db.store.live_node_count()} nodes / ${s.db.store.live_rel_count()} rels) is untouched.", preview_banner_st)
+                }
             }
             v.row("query_row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
                 v.field(
@@ -719,10 +1105,10 @@ pub fn explorer_draw(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
                 v.button_styled("btn_run", "Run Cypher", run_btn, .RunCurrentQuery)
             }
             v.row("presets_row", ui.Box { gap: 6.0 }) { mut v =>
-                v.button_styled("p_all", "All Graph", preset_btn, .RunPreset("MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m LIMIT 100"))
+                v.button_styled("p_all", "All Graph", preset_btn, .RunPreset(ALL_GRAPH_QUERY))
                 v.button_styled("p_act", "Actors & Movies", preset_btn, .RunPreset("MATCH (p:Person)-[r:ACTED_IN]->(m:Movie) RETURN p, r, m"))
                 v.button_styled("p_dir", "Directors", preset_btn, .RunPreset("MATCH (p:Person)-[r:DIRECTED]->(m:Movie) RETURN p, r, m"))
-                v.button_styled("p_sp", "Shortest Path", preset_btn, .RunPreset("MATCH p = shortestPath((a:Person {name: 'Sandra Bullock'})-[*..6]-(b:Person {name: 'Hugo Weaving'})) RETURN p"))
+                v.button_styled("p_sp", "Shortest Path", preset_btn, .RunShortestPathPreset)
                 v.button_styled("p_cnt", "Cast Counts", preset_btn, .RunPreset("MATCH (m:Movie)<-[:ACTED_IN]-(p:Person) RETURN m.title AS Movie, count(p) AS CastSize ORDER BY CastSize DESC"))
             }
             if s.error_banner is .Some(err_msg) {
@@ -745,12 +1131,12 @@ pub fn explorer_draw(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
 pub fn run_desktop_explorer(move db: neo4blood.adapters.DatabaseEngine) -> u8 needs { std.sys.Fs, std.sys.Clock, ui.WindowHost } {
     let state = ExplorerState.new(move db)
     if state.db.store.live_node_count() > 0 {
-        state.run_cypher("MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m LIMIT 100")
+        state.run_cypher(ALL_GRAPH_QUERY)
     }
     ui.app.run(
         "Neo4blood Explorer",
-        1280.0,
-        820.0,
+        1300.0,
+        840.0,
         move state,
         |s, mut v| { explorer_draw(s, mut v) },
         |mut s, move msg, mut cmds| { explorer_on(mut s, move msg, mut cmds) },

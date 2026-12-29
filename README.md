@@ -22,9 +22,9 @@
 - **Slice 5 — Native Blood Desktop Graph Explorer (`pkg/ui`)** (`blood/src/ui/`)
   - Pure Blood native GPU desktop application built with `pkg/ui` and `pkg/ui/app` (`ui.app.run`) backed directly by the in-process ACID `DatabaseEngine` (zero HTTP / browser overhead).
   - **3-Pane Neo4j Explorer Layout**:
-    - **Top Bar**: Editable Cypher query `v.field`, `Run Cypher` button, preset query chips (`All Graph`, `Actors & Movies`, `Directors`, `Shortest Path`, `Cast Counts`), one-click `Load Movies Sample` loader, live node/rel counters, and dismissible GQL error banner.
+    - **Top Bar**: Editable Cypher query `v.field`, `Run Cypher` button, preset query chips (`All Graph` with no `LIMIT` cap, `Actors & Movies`, `Directors`, adaptive `Shortest Path` that auto-selects connected live nodes such as `Tom Hanks <-> Keanu Reeves`, and `Cast Counts`), non-destructive in-memory `Preview Movies Sample` mode (with `Return to Live DB` and explicit `Write Sample to DB` controls so your persistent DB is never modified unintentionally), live node/rel counters, and dismissible GQL error banner.
     - **Left Schema Sidebar**: Scrollable clickable Node Label chips (color-coded with live counts), Relationship Type chips, Property Keys, Constraints, and Recent Queries history.
-    - **Center Stage**: Switchable **Graph** (native GPU `ui.canvas.Ctx` force-directed layout with curved Bezier edges, solid directional arrowheads, anti-aliased circular node discs, selection halos, neighbor spotlighting, zoom/fit/step-physics toolbar, and interactive entity chips), **Table**, and **JSON** views.
+    - **Center Stage**: Switchable **Graph** (multi-layer batched native GPU `ui.canvas.Ctx` force-directed layout rendering 171+ nodes / 253+ rels with zero dropped strokes, curved Bezier edges, solid directional arrowheads, anti-aliased circular node discs, selection halos, neighbor spotlighting, **direct canvas click-to-select, double-click-to-expand, drag-to-move/pan, and scroll-to-zoom**, plus a full unfiltered searchable Nodes/Rels grid), **Table** (aligned multi-column grid with compact entity formatting and horizontal pan controls), and **JSON** (pretty-printed multi-line output with line numbers and horizontal pan controls) views.
     - **Right Property Inspector Drawer**: Inspect selected node/relationship `id`, `elementId`, labels/type, and properties; trigger live in-process `Expand`, `Center`, `Hide`, and per-label color swatches.
 
 > **Pre-Alpha Security Cutline:** Because Blood v0.0.26's native TLS/crypto packages are unaudited, `neo4blood serve` binds plaintext locally (`127.0.0.1`) by default and implements Basic Auth metadata verification while delegating production TLS termination to an external reverse proxy (e.g., Envoy, Caddy, or Nginx). See [sdd/06-deferred-and-cutlines.md](sdd/06-deferred-and-cutlines.md) for details and deferred JVM-only modules.
@@ -67,16 +67,20 @@
 ## Quick Start
 
 ### Prerequisites
-- **[Blood](https://blood-lang.org/) v0.0.26+** and Clang 16+
+- **[Blood](https://blood-lang.org/) v0.0.26+**
   ```bash
   curl -fsSL https://blood-lang.org/install.sh | sh
   export PATH="$HOME/.blood/bin:$PATH"
   blood --version
   ```
-- **Native Desktop Window Rendering (`pkg/ui`)**:
+- **C Compiler & Native Desktop Window Rendering (`pkg/ui`)**:
+  - **Linux (Windowed Desktop UI)**:
+    - **Clang 19+** is required to compile the windowed `pkg/ui` native backend on Linux (`Clang 16+` is only sufficient for headless CLI/server builds without a window). If your default `clang` is older, install `clang-19` (or newer) and point `BLOOD_CC=clang-19` (or symlink `clang`).
+    - **`wgpu-native` v29 headers & library**: Place the WebGPU headers (`webgpu.h`, `wgpu.h`) under **`/usr/local/include/webgpu`** (e.g. `/usr/local/include/webgpu/webgpu.h` and `/usr/local/include/webgpu/wgpu.h`) and install `libwgpu_native.so` into `/usr/local/lib` (then run `sudo ldconfig`), so `blood build` detects WebGPU and enables the windowed backend instead of falling back to the headless stub.
+    - **System dev libraries**: Vulkan driver + Wayland / XCB / `xkbcommon` / FreeType / HarfBuzz / Fontconfig dev packages (`libwayland-dev`, `libxcb1-dev`, `libxkbcommon-dev`, `libfreetype-dev`, `libharfbuzz-dev`, `libfontconfig-dev`).
+    - *(Headless CLI, `neo4blood serve`, and `blood test` work on Linux with Clang 16+ and without WebGPU/display packages.)*
   - **macOS**: Xcode Command Line Tools 16.3+ (native Metal GPU window out of the box)
-  - **Linux**: Vulkan driver + `wgpu-native` v29 + Wayland/XCB/FreeType/HarfBuzz/Fontconfig dev packages (headless tests & CLI/server work without GPU packages)
-  - **Windows**: Clang 16+, Win32/D3D12/DirectWrite (experimental in Blood `0.x`)
+  - **Windows**: Clang 19+, Win32/D3D12/DirectWrite (experimental in Blood `0.x`)
 
 ### Build & Run Tests
 
@@ -100,7 +104,7 @@ blood build neo4blood.main -o ./neo4blood
 # Seed the Movies graph and run Cypher directly from CLI
 ./neo4blood seed --data-dir ./data
 ./neo4blood exec --data-dir ./data --format table \
-  "MATCH p = shortestPath((a:Person {name: 'Sandra Bullock'})-[*..6]-(b:Person {name: 'Hugo Weaving'})) RETURN length(p) AS hops"
+  "MATCH p = shortestPath((a:Person {name: 'Keanu Reeves'})-[*..6]-(b:Person {name: 'Hugo Weaving'})) RETURN length(p) AS hops"
 
 # Checkpoint WAL into a compact snapshot & inspect status
 ./neo4blood checkpoint --data-dir ./data
@@ -118,8 +122,8 @@ blood build neo4blood.main -o ./neo4blood
 | :--- | :--- |
 | `blood check` (types, ownership, refinements, effects) | Pass |
 | `blood lint` (static analysis & zero unwired exports) | Pass (0 warnings / 0 errors) |
-| `blood test` (unit, golden, `MemFs` torn-WAL recovery, 3 `std.Tape` property tests, 2 `pkg/verify` proofs, 3 headless `pkg/ui` GPU canvas & 3-pane Scene tests) | Pass (29 / 29) |
-| `blood build` (`./neo4blood` 2.1 MB native binary with `pkg/ui` embedded) | Pass |
+| `blood test` (unit, golden, `MemFs` torn-WAL recovery, 3 `std.Tape` property tests, 2 `pkg/verify` proofs, 7 headless `pkg/ui` GPU canvas & interactive Explorer tests) | Pass (33 / 33) |
+| `blood build` (`./neo4blood` native binary with `pkg/ui` embedded) | Pass |
 | Live Bolt v5.4 TCP handshake + `HELLO`/`LOGON`/`RUN`/`PULL`/`GOODBYE` | Pass |
 | Live headless HTTP Query API v2, `tx/commit` & WAL restart durability | Pass |
 

@@ -1,8 +1,10 @@
 namespace neo4blood.ui_app
 
-pub const CANVAS_W: f32 = 720.0
-pub const CANVAS_H: f32 = 430.0
-pub const NODE_RADIUS: f32 = 16.0
+pub const CANVAS_W: f32 = 740.0
+pub const CANVAS_H: f32 = 420.0
+pub const NODE_RADIUS: f32 = 15.0
+pub const EDGE_BATCH_SIZE: u64 = 110
+pub const NODE_BATCH_SIZE: u64 = 110
 
 @derive(Eq, Show)
 pub struct LabelColorEntry {
@@ -89,6 +91,10 @@ pub struct GraphLayout {
     pub pan_y: f32,
     pub selected_node_id: Option<i64>,
     pub selected_rel_id: Option<i64>,
+    pub drag_node_id: Option<i64>,
+    pub panning: bool,
+    pub last_ptr_x: f32,
+    pub last_ptr_y: f32,
 }
 
 pub fn GraphLayout.empty() -> GraphLayout {
@@ -100,6 +106,10 @@ pub fn GraphLayout.empty() -> GraphLayout {
         pan_y: 0.0,
         selected_node_id: .None,
         selected_rel_id: .None,
+        drag_node_id: .None,
+        panning: false,
+        last_ptr_x: 0.0,
+        last_ptr_y: 0.0,
     }
 }
 
@@ -123,8 +133,12 @@ pub fn GraphLayout.load_graph(
         l.rels.clear()
         l.selected_node_id = .None
         l.selected_rel_id = .None
+        l.drag_node_id = .None
+        l.panning = false
     }
     let total = if g.nodes.is_empty() { 1u64 } else { g.nodes.len() }
+    // Golden-angle spiral gives clean initial separation for both small (15) and large (171+) graphs
+    let golden: f32 = 2.3999632
     for idx in 0..g.nodes.len() {
         let nv = g.nodes[idx].clone()
         for lbl in nv.labels {
@@ -133,8 +147,16 @@ pub fn GraphLayout.load_graph(
         if find_node_index(l.nodes, nv.id) is .Some(existing_i) {
             l.nodes[existing_i].node = move nv
         } else {
-            let angle = std.f32.TAU * idx.to_f32() / total.to_f32()
-            let radius: f32 = 95.0 + (idx % 3).to_f32() * 24.0
+            let angle = if total <= 24 {
+                std.f32.TAU * idx.to_f32() / total.to_f32()
+            } else {
+                idx.to_f32() * golden
+            }
+            let radius: f32 = if total <= 24 {
+                95.0 + (idx % 3).to_f32() * 24.0
+            } else {
+                32.0 * std.f32.sqrt((idx + 1).to_f32())
+            }
             let x = std.f32.cos(angle) * radius
             let y = std.f32.sin(angle) * radius
             l.nodes.push(LayoutNode { node: move nv, x: x, y: y, vx: 0.0, vy: 0.0 })
@@ -152,17 +174,24 @@ pub fn GraphLayout.load_graph(
             l.rels.push(rv.clone())
         }
     }
-    l.step_physics(45)
+    let iters: u64 = if l.nodes.len() <= 40 {
+        40
+    } else if l.nodes.len() <= 120 {
+        18
+    } else {
+        10
+    }
+    l.step_physics(iters)
     l.fit_to_viewport(CANVAS_W, CANVAS_H)
 }
 
 pub fn GraphLayout.step_physics(mut l: GraphLayout, iterations: u64) {
     let n = l.nodes.len()
     if n <= 1 { return }
-    let repulsion: f32 = 2400.0
-    let spring_len: f32 = 92.0
-    let spring_k: f32 = 0.025
-    let gravity: f32 = 0.012
+    let repulsion: f32 = if n > 80 { 1600.0 } else { 2400.0 }
+    let spring_len: f32 = if n > 80 { 72.0 } else { 92.0 }
+    let spring_k: f32 = 0.024
+    let gravity: f32 = 0.010
     let damping: f32 = 0.80
 
     for _ in 0..iterations {
@@ -171,6 +200,7 @@ pub fn GraphLayout.step_physics(mut l: GraphLayout, iterations: u64) {
                 let dx = l.nodes[j].x - l.nodes[i].x
                 let dy = l.nodes[j].y - l.nodes[i].y
                 let dist = std.f32.hypot(dx, dy)
+                if n > 100 && dist > 320.0 { continue }
                 let safe_d = if dist < 8.0 { 8.0 } else { dist }
                 let f = repulsion / (safe_d * safe_d)
                 let ux = if dist < 0.001 { 1.0 } else { dx / dist }
@@ -239,7 +269,7 @@ pub fn GraphLayout.fit_to_viewport(mut l: GraphLayout, vw: f32, vh: f32) {
     let sx = vw / gw
     let sy = vh / gh
     let z = std.f32.min(std.f32.min(sx, sy), 1.35)
-    l.zoom = std.f32.max(0.35, z)
+    l.zoom = std.f32.max(0.22, z)
     let cx = (min_x + max_x) * 0.5
     let cy = (min_y + max_y) * 0.5
     l.pan_x = -cx * l.zoom
@@ -267,33 +297,54 @@ pub fn GraphLayout.hide_node(mut l: GraphLayout, nid: i64) {
     if l.selected_node_id == .Some(nid) {
         l.selected_node_id = .None
     }
+    if l.drag_node_id == .Some(nid) {
+        l.drag_node_id = .None
+    }
 }
 
-priv fn world_to_canvas(l: GraphLayout, wx: f32, wy: f32, vw: f32, vh: f32) -> ui.canvas.Pt {
+pub fn world_to_canvas(l: GraphLayout, wx: f32, wy: f32, vw: f32, vh: f32) -> ui.canvas.Pt {
     ui.canvas.Pt.new(vw * 0.5 + l.pan_x + wx * l.zoom, vh * 0.5 + l.pan_y + wy * l.zoom)
 }
 
-priv fn draw_filled_disc(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, ink: ui.Color) {
-    let fill_st = ui.canvas.StrokeStyle { width: radius, ink: ink }
-    ui.canvas.Ctx.ring(mut c, center, radius * 0.5, 0.0, std.f32.TAU, 1.0, fill_st)
+pub fn canvas_to_world(l: GraphLayout, sx: f32, sy: f32, vw: f32, vh: f32) -> (f32, f32) {
+    let z = std.f32.max(l.zoom, 0.05)
+    ((sx - vw * 0.5 - l.pan_x) / z, (sy - vh * 0.5 - l.pan_y) / z)
 }
 
-pub fn paint_graph_canvas(l: GraphLayout, colors: Vec<LabelColorEntry>, mut c: ui.canvas.Ctx) {
-    let vw = CANVAS_W
-    let vh = CANVAS_H
-
-    // Subtle background coordinate grid
-    let grid_st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0x1E293Bu32, 0.35) }
-    for gx in 1..9u64 {
-        let x = gx.to_f32() * (vw / 9.0)
-        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, vh), grid_st)
+pub fn GraphLayout.hit_test_node(l: GraphLayout, sx: f32, sy: f32, vw: f32, vh: f32) -> Option<i64> {
+    let r_hit = std.f32.max(10.0, NODE_RADIUS * l.zoom) + 5.0
+    let best_id: Option<i64> = .None
+    let best_dist: f32 = r_hit + 1.0
+    for ln in l.nodes {
+        let p = world_to_canvas(l, ln.x, ln.y, vw, vh)
+        let d = std.f32.hypot(p.x - sx, p.y - sy)
+        if d <= r_hit && d < best_dist {
+            best_dist = d
+            best_id = .Some(ln.node.id)
+        }
     }
-    for gy in 1..6u64 {
-        let y = gy.to_f32() * (vh / 6.0)
-        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(vw, y), grid_st)
-    }
+    best_id
+}
 
-    // Draw relationships as curved quadratic Beziers with solid directional arrowheads
+priv fn edge_curve_offset(rels: Vec<neo4blood.core.RelValue>, ri: u64) -> f32 {
+    let r = rels[ri]
+    let parallel_idx: i64 = 0
+    for prev in 0..ri {
+        let pr = rels[prev]
+        if (pr.start_id == r.start_id && pr.end_id == r.end_id) || (pr.start_id == r.end_id && pr.end_id == r.start_id) {
+            parallel_idx += 1
+        }
+    }
+    if parallel_idx == 0 {
+        0.0
+    } else {
+        ((parallel_idx % 2) * 2 - 1).to_f32() * 24.0 * ((parallel_idx + 1) / 2).to_f32()
+    }
+}
+
+pub fn GraphLayout.hit_test_rel(l: GraphLayout, sx: f32, sy: f32, vw: f32, vh: f32) -> Option<i64> {
+    let best_id: Option<i64> = .None
+    let best_dist: f32 = 14.0
     for ri in 0..l.rels.len() {
         let r = l.rels[ri]
         let si_opt = find_node_index(l.nodes, r.start_id)
@@ -306,16 +357,71 @@ pub fn paint_graph_canvas(l: GraphLayout, colors: Vec<LabelColorEntry>, mut c: u
                 let dy = pe.y - ps.y
                 let dist = std.f32.hypot(dx, dy)
                 if dist < 2.0 { continue }
-
-                // Compute slight curve offset for parallel / bidirectional edges
-                let parallel_idx: i64 = 0
-                for prev in 0..ri {
-                    let pr = l.rels[prev]
-                    if (pr.start_id == r.start_id && pr.end_id == r.end_id) || (pr.start_id == r.end_id && pr.end_id == r.start_id) {
-                        parallel_idx += 1
-                    }
+                let curve = edge_curve_offset(l.rels, ri)
+                let ctrl_x = (ps.x + pe.x) * 0.5 - (dy / dist) * curve
+                let ctrl_y = (ps.y + pe.y) * 0.5 + (dx / dist) * curve
+                // Midpoint on quadratic Bezier at t = 0.5
+                let mx = 0.25 * ps.x + 0.5 * ctrl_x + 0.25 * pe.x
+                let my = 0.25 * ps.y + 0.5 * ctrl_y + 0.25 * pe.y
+                let d = std.f32.hypot(mx - sx, my - sy)
+                if d < best_dist {
+                    best_dist = d
+                    best_id = .Some(r.id)
                 }
-                let curve: f32 = if parallel_idx == 0 { 0.0 } else { ((parallel_idx % 2) * 2 - 1).to_f32() * 24.0 * ((parallel_idx + 1) / 2).to_f32() }
+            }
+        }
+    }
+    best_id
+}
+
+pub fn GraphLayout.move_node_to_screen(mut l: GraphLayout, nid: i64, sx: f32, sy: f32, vw: f32, vh: f32) {
+    if find_node_index(l.nodes, nid) is .Some(idx) {
+        let wpos = canvas_to_world(l, sx, sy, vw, vh)
+        l.nodes[idx].x = wpos.0
+        l.nodes[idx].y = wpos.1
+        l.nodes[idx].vx = 0.0
+        l.nodes[idx].vy = 0.0
+    }
+}
+
+priv fn draw_filled_disc(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, radius: f32, ink: ui.Color) {
+    let fill_st = ui.canvas.StrokeStyle { width: radius, ink: ink }
+    ui.canvas.Ctx.ring(mut c, center, radius * 0.5, 0.0, std.f32.TAU, 1.0, fill_st)
+}
+
+pub fn paint_grid_layer(mut c: ui.canvas.Ctx) {
+    let vw = CANVAS_W
+    let vh = CANVAS_H
+    let grid_st = ui.canvas.StrokeStyle { width: 1.0, ink: ui.Color.from_rgb(0x1E293Bu32, 0.35) }
+    for gx in 1..9u64 {
+        let x = gx.to_f32() * (vw / 9.0)
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, vh), grid_st)
+    }
+    for gy in 1..6u64 {
+        let y = gy.to_f32() * (vh / 6.0)
+        ui.canvas.Ctx.line(mut c, ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(vw, y), grid_st)
+    }
+}
+
+pub fn paint_edges_batch(l: GraphLayout, start_idx: u64, end_idx: u64, mut c: ui.canvas.Ctx) {
+    let vw = CANVAS_W
+    let vh = CANVAS_H
+    let hi = if end_idx > l.rels.len() { l.rels.len() } else { end_idx }
+    let r_draw = std.f32.max(6.0, NODE_RADIUS * l.zoom)
+    for ri in start_idx..hi {
+        let r = l.rels[ri]
+        let si_opt = find_node_index(l.nodes, r.start_id)
+        let ei_opt = find_node_index(l.nodes, r.end_id)
+        if si_opt is .Some(si) {
+            if ei_opt is .Some(ei) {
+                let ps = world_to_canvas(l, l.nodes[si].x, l.nodes[si].y, vw, vh)
+                let pe = world_to_canvas(l, l.nodes[ei].x, l.nodes[ei].y, vw, vh)
+                let dx = pe.x - ps.x
+                let dy = pe.y - ps.y
+                let dist = std.f32.hypot(dx, dy)
+                if dist < 2.0 { continue }
+
+                let curve = edge_curve_offset(l.rels, ri)
                 let mid_x = (ps.x + pe.x) * 0.5 - (dy / dist) * curve
                 let mid_y = (ps.y + pe.y) * 0.5 + (dx / dist) * curve
                 let ctrl = ui.canvas.Pt.new(mid_x, mid_y)
@@ -323,8 +429,7 @@ pub fn paint_graph_canvas(l: GraphLayout, colors: Vec<LabelColorEntry>, mut c: u
                 let tx = pe.x - mid_x
                 let ty = pe.y - mid_y
                 let td = std.f32.max(std.f32.hypot(tx, ty), 1.0)
-                let r_scaled = NODE_RADIUS * l.zoom
-                let tip = ui.canvas.Pt.new(pe.x - (tx / td) * (r_scaled + 4.0), pe.y - (ty / td) * (r_scaled + 4.0))
+                let tip = ui.canvas.Pt.new(pe.x - (tx / td) * (r_draw + 3.0), pe.y - (ty / td) * (r_draw + 3.0))
 
                 let is_sel_rel = l.selected_rel_id == .Some(r.id)
                 let touches_sel = match l.selected_node_id {
@@ -336,27 +441,31 @@ pub fn paint_graph_canvas(l: GraphLayout, colors: Vec<LabelColorEntry>, mut c: u
                 } else if touches_sel {
                     ui.Color.from_rgb(0x94A3B8u32, 0.95)
                 } else if l.selected_node_id is .Some(_) {
-                    ui.Color.from_rgb(0x475569u32, 0.30)
+                    ui.Color.from_rgb(0x475569u32, 0.28)
                 } else {
-                    ui.Color.from_rgb(0x64748Bu32, 0.80)
+                    ui.Color.from_rgb(0x64748Bu32, 0.78)
                 }
-                let edge_w: f32 = if is_sel_rel { 2.8 } else if touches_sel { 2.0 } else { 1.4 }
+                let edge_w: f32 = if is_sel_rel { 2.8 } else if touches_sel { 2.0 } else { 1.3 }
                 let est = ui.canvas.StrokeStyle { width: edge_w, ink: edge_ink, caps: ui.CAP_ROUND }
                 ui.canvas.Ctx.quad_bezier(mut c, ps, ctrl, tip, est)
 
-                // Directional arrowhead triangle
                 let ang = std.f32.atan2(tip.y - mid_y, tip.x - mid_x)
-                let alen: f32 = 8.0
+                let alen: f32 = std.f32.max(5.5, 7.5 * std.f32.min(l.zoom, 1.1))
                 let a1 = ui.canvas.Pt.new(tip.x - alen * std.f32.cos(ang - 0.42), tip.y - alen * std.f32.sin(ang - 0.42))
                 let a2 = ui.canvas.Pt.new(tip.x - alen * std.f32.cos(ang + 0.42), tip.y - alen * std.f32.sin(ang + 0.42))
                 ui.canvas.Ctx.tri_solid(mut c, tip, a1, a2, edge_ink, 0u32)
             }
         }
     }
+}
 
-    // Draw nodes as filled GPU discs + outer border rings + selection halo
-    let r_draw = std.f32.max(8.0, NODE_RADIUS * l.zoom)
-    for ln in l.nodes {
+pub fn paint_nodes_batch(l: GraphLayout, colors: Vec<LabelColorEntry>, start_idx: u64, end_idx: u64, mut c: ui.canvas.Ctx) {
+    let vw = CANVAS_W
+    let vh = CANVAS_H
+    let hi = if end_idx > l.nodes.len() { l.nodes.len() } else { end_idx }
+    let r_draw = std.f32.max(6.0, NODE_RADIUS * l.zoom)
+    for ni in start_idx..hi {
+        let ln = l.nodes[ni]
         let center = world_to_canvas(l, ln.x, ln.y, vw, vh)
         let primary = if ln.node.labels.is_empty() { "" } else { ln.node.labels[0] }
         let base_col = lookup_label_color(colors, primary)
@@ -375,14 +484,14 @@ pub fn paint_graph_canvas(l: GraphLayout, colors: Vec<LabelColorEntry>, mut c: u
         }
 
         let fill = if l.selected_node_id is .Some(_) && !is_neighbor {
-            ui.Color.with_alpha(base_col, 0.28)
+            ui.Color.with_alpha(base_col, 0.25)
         } else {
             base_col
         }
 
         if is_sel {
-            let halo = ui.canvas.StrokeStyle { width: 3.5, ink: ui.Color.from_rgb(0x38BDF8u32, 0.75) }
-            ui.canvas.Ctx.ring(mut c, center, r_draw + 5.0, 0.0, std.f32.TAU, 1.0, halo)
+            let halo = ui.canvas.StrokeStyle { width: 3.5, ink: ui.Color.from_rgb(0x38BDF8u32, 0.80) }
+            ui.canvas.Ctx.ring(mut c, center, r_draw + 4.5, 0.0, std.f32.TAU, 1.0, halo)
         }
 
         draw_filled_disc(mut c, center, r_draw, fill)
@@ -392,7 +501,13 @@ pub fn paint_graph_canvas(l: GraphLayout, colors: Vec<LabelColorEntry>, mut c: u
         } else {
             ui.Color.from_rgb(0x0B1120u32, 0.95)
         }
-        let rim = ui.canvas.StrokeStyle { width: if is_sel { 2.2 } else { 1.6 }, ink: rim_col }
+        let rim = ui.canvas.StrokeStyle { width: if is_sel { 2.2 } else { 1.4 }, ink: rim_col }
         ui.canvas.Ctx.ring(mut c, center, r_draw, 0.0, std.f32.TAU, 1.0, rim)
     }
+}
+
+pub fn paint_graph_canvas(l: GraphLayout, colors: Vec<LabelColorEntry>, mut c: ui.canvas.Ctx) {
+    paint_grid_layer(mut c)
+    paint_edges_batch(l, 0, l.rels.len(), mut c)
+    paint_nodes_batch(l, colors, 0, l.nodes.len(), mut c)
 }

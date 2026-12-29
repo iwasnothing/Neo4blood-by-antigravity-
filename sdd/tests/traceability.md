@@ -16,4 +16,4 @@
 | `REQ-HTTP-001..002` | `TC-HTTP-001` | Wire + Live HTTP | `fixtures/wire/http_query_api_v2.json` | `blood/src/adapters/protocol_tests.blood` + Live HTTP | Verified |
 | `REQ-AUTH-001` | `TC-HTTP-001` | Unit | `fixtures/wire/http_query_api_v2.json` | `blood/src/adapters/protocol_tests.blood` | Verified |
 | `REQ-CLI-001` | `TC-E2E-001` | E2E Binary | `./neo4blood seed/exec/checkpoint/status/serve` | Live CLI + WAL Recovery | Verified |
-| `REQ-UI-001..005` | `TC-UI-001..003` | Native GPU Canvas + Elm + Headless `ui.Scene` | `blood/src/ui/*` (`pkg/ui` + `pkg/ui/app`) | `blood/src/ui/explorer_app_tests.blood` | Verified |
+| `REQ-UI-001..005` | `TC-UI-001..007` | Native GPU Canvas + Elm + Interactive Input + Headless `ui.Scene` | `blood/src/ui/*` (`pkg/ui` + `pkg/ui/app`) | `blood/src/ui/explorer_app_tests.blood` | Verified |

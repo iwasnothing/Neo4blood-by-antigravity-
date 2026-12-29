@@ -1,12 +1,14 @@
 namespace neo4blood.ui_app
 
-test "TC-UI-001 native GPU canvas renders Movies graph strokes and arrowheads cleanly" {
+test "TC-UI-001 native GPU canvas renders Movies graph strokes and arrowheads cleanly without mutating live DB" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = neo4blood.adapters.DatabaseEngine.open("/uidb1", "neo4j")?
         let state = ExplorerState.new(move db)
         let cmds = ui.Cmds.new<ExplorerMsg>()
-        explorer_on(mut state, .LoadMoviesSample, mut cmds)
+        explorer_on(mut state, .PreviewMoviesSample, mut cmds)
 
+        assert state.is_preview()
+        assert state.db.store.live_node_count() == 0
         assert state.layout.nodes.len() == 15
         assert state.layout.rels.len() == 20
         assert state.label_counts.len() == 3
@@ -26,8 +28,8 @@ test "TC-UI-002 native Explorer state machine: query, select, expand, style, vie
         let state = ExplorerState.new(move db)
         let cmds = ui.Cmds.new<ExplorerMsg>()
 
-        // Load sample Movies graph
-        explorer_on(mut state, .LoadMoviesSample, mut cmds)
+        // Preview sample Movies graph without modifying disk DB
+        explorer_on(mut state, .PreviewMoviesSample, mut cmds)
         assert state.error_banner is .None
         assert state.view_mode == .Graph
 
@@ -37,7 +39,7 @@ test "TC-UI-002 native Explorer state machine: query, select, expand, style, vie
         assert state.layout.nodes.len() == 9
         assert state.rows.len() == 10
 
-        // Select first node & expand its neighbors from in-process DatabaseEngine
+        // Select first node & expand its neighbors from active store
         let first_id = state.layout.nodes[0].node.id
         explorer_on(mut state, .SelectNode(first_id), mut cmds)
         assert state.layout.selected_node_id == .Some(first_id)
@@ -60,21 +62,200 @@ test "TC-UI-002 native Explorer state machine: query, select, expand, style, vie
     }
 }
 
-test "TC-UI-003 headless pkg/ui Scene layout and draw pass builds 3-pane desktop Explorer" {
+test "TC-UI-003 headless pkg/ui Scene layout and draw pass builds 3-pane desktop Explorer across Graph, Table, and JSON views" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = neo4blood.adapters.DatabaseEngine.open("/uidb3", "neo4j")?
         let state = ExplorerState.new(move db)
         let cmds = ui.Cmds.new<ExplorerMsg>()
-        explorer_on(mut state, .LoadMoviesSample, mut cmds)
+        explorer_on(mut state, .PreviewMoviesSample, mut cmds)
         explorer_on(mut state, .SelectNode(0), mut cmds)
 
         let text = ui.OutlineText {}
         let sh = ui.Window.headless(.Dark)
         let scene = ui.Scene.open<ExplorerMsg>(512u64, 1280.0, 820.0)
         scene.prefer(.Instant)
+
+        // Graph view
         let _ = scene.step_with(state, mut sh, text, explorer_draw)
-        // Verify root, topbar, sidebar, stage, and inspector all laid out with non-zero bounds
         let root_r = scene.rect_of(ui.key("root")) ?? ui.Rect.zero()
         assert root_r.w == 1280.0 && root_r.h == 820.0
+
+        // Table view
+        explorer_on(mut state, .SwitchView(.Table), mut cmds)
+        let _ = scene.step_with(state, mut sh, text, explorer_draw)
+
+        // JSON view
+        explorer_on(mut state, .SwitchView(.Json), mut cmds)
+        let _ = scene.step_with(state, mut sh, text, explorer_draw)
+    }
+}
+
+test "TC-UI-004 QA #1: Shortest Path preset adapts to Movies DB without Sandra Bullock and to custom graphs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // Case A: Public-style Movies dataset with Tom Hanks & Keanu Reeves (NO Sandra Bullock)
+        let db = neo4blood.adapters.DatabaseEngine.open("/uidb4a", "neo4j")?
+        let _ = db.execute_autocommit("CREATE (th:Person {name: 'Tom Hanks'})-[:ACTED_IN]->(ca:Movie {title: 'Cloud Atlas'})<-[:ACTED_IN]-(hw:Person {name: 'Hugo Weaving'})-[:ACTED_IN]->(m:Movie {title: 'The Matrix'})<-[:ACTED_IN]-(kr:Person {name: 'Keanu Reeves'})", [])?
+        let state = ExplorerState.new(move db)
+        let cmds = ui.Cmds.new<ExplorerMsg>()
+        explorer_on(mut state, .RunShortestPathPreset, mut cmds)
+
+        assert state.error_banner is .None
+        assert state.query_text.contains("Tom Hanks")
+        assert state.query_text.contains("Keanu Reeves")
+        assert state.layout.nodes.len() == 5
+        assert state.layout.rels.len() == 4
+
+        // Case B: Custom non-Movie graph with arbitrary labels (no Person nodes at all)
+        let db2 = neo4blood.adapters.DatabaseEngine.open("/uidb4b", "neo4j")?
+        let _ = db2.execute_autocommit("CREATE (a:Service {name: 'gateway'})-[:CALLS]->(b:Service {name: 'auth'})-[:CALLS]->(c:Service {name: 'ledger'})", [])?
+        let state2 = ExplorerState.new(move db2)
+        explorer_on(mut state2, .RunShortestPathPreset, mut cmds)
+        assert state2.error_banner is .None
+        assert state2.layout.nodes.len() >= 2
+        assert state2.layout.rels.len() >= 1
+    }
+}
+
+test "TC-UI-005 QA #2: All Graph returns full 180-node / 260-rel graph without LIMIT 100 and paints across GPU batches with zero drops" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = neo4blood.adapters.DatabaseEngine.open("/uidb5", "neo4j")?
+        // Seed 180 nodes and 260 relationships directly into the live DB
+        let node_ids: Vec<i64> = []
+        let ops: Vec<neo4blood.core.WalOp> = []
+        for i in 0u64..180u64 {
+            let lbls: Vec<str> = if i % 2 == 0 { ["Person"] } else { ["Movie"] }
+            let props: Vec<neo4blood.core.PropEntry> = [
+                neo4blood.core.PropEntry { key: "name", value: .Str("Entity $i") },
+            ]
+            let nid = db.store.create_node(lbls, props, mut ops)?
+            node_ids.push(nid)
+        }
+        for i in 0u64..260u64 {
+            let s = node_ids[i % 180u64]
+            let e = node_ids[(i * 7 + 3) % 180u64]
+            if s != e {
+                let _ = db.store.create_rel(s, e, "LINKED", [], mut ops)?
+            }
+        }
+
+        let state = ExplorerState.new(move db)
+        let cmds = ui.Cmds.new<ExplorerMsg>()
+        assert !ALL_GRAPH_QUERY.contains("LIMIT")
+        explorer_on(mut state, .RunPreset(ALL_GRAPH_QUERY), mut cmds)
+        assert state.error_banner is .None
+        assert state.layout.nodes.len() == 180
+        assert state.layout.rels.len() == 260
+
+        // Verify batched canvas painting renders every edge and every node with 0 dropped primitives
+        let rect = ui.Rect.new(0.0, 0.0, CANVAS_W, CANVAS_H)
+        let gctx = ui.canvas.Ctx.new(rect, 0u64)
+        paint_grid_layer(mut gctx)
+        assert gctx.dropped() == 0
+
+        let total_edge_tris: u64 = 0
+        let eo: u64 = 0
+        while eo < state.layout.rels.len() {
+            let ectx = ui.canvas.Ctx.new(rect, 0u64)
+            paint_edges_batch(state.layout, eo, eo + EDGE_BATCH_SIZE, mut ectx)
+            assert ectx.dropped() == 0
+            total_edge_tris += ectx.tri_len()
+            eo += EDGE_BATCH_SIZE
+        }
+        assert total_edge_tris == 260
+
+        let total_node_strokes: u64 = 0
+        let no: u64 = 0
+        while no < state.layout.nodes.len() {
+            let nctx = ui.canvas.Ctx.new(rect, 0u64)
+            paint_nodes_batch(state.layout, state.label_colors, no, no + NODE_BATCH_SIZE, mut nctx)
+            assert nctx.dropped() == 0
+            total_node_strokes += nctx.len()
+            no += NODE_BATCH_SIZE
+        }
+        // Each node uses 2 strokes (disc fill + rim) => 360 strokes across 2 batches
+        assert total_node_strokes == 360
+    }
+}
+
+test "TC-UI-006 QA #3: Direct canvas click, double-click expand, drag, wheel zoom, and unfiltered full entity picker" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = neo4blood.adapters.DatabaseEngine.open("/uidb6", "neo4j")?
+        let state = ExplorerState.new(move db)
+        let cmds = ui.Cmds.new<ExplorerMsg>()
+        explorer_on(mut state, .PreviewMoviesSample, mut cmds)
+
+        // Pick a specific node and compute its exact screen coordinates on the canvas
+        let tid = state.layout.nodes[4].node.id
+        let orig_x = state.layout.nodes[4].x
+        let orig_y = state.layout.nodes[4].y
+        let sc = world_to_canvas(state.layout, orig_x, orig_y, CANVAS_W, CANVAS_H)
+
+        // Single-click directly on the canvas selects that node
+        explorer_on(mut state, .CanvasDown { x: sc.x, y: sc.y, clicks: 1 }, mut cmds)
+        assert state.layout.selected_node_id == .Some(tid)
+        assert state.layout.drag_node_id == .Some(tid)
+
+        // Dragging moves the node's world position
+        explorer_on(mut state, .CanvasMove { x: sc.x + 45.0, y: sc.y - 30.0 }, mut cmds)
+        explorer_on(mut state, .CanvasUp, mut cmds)
+        assert state.layout.drag_node_id is .None
+        let moved_x = state.layout.nodes[4].x
+        let moved_y = state.layout.nodes[4].y
+        assert moved_x != orig_x || moved_y != orig_y
+
+        // Wheel zooms camera cleanly
+        let z0 = state.layout.zoom
+        explorer_on(mut state, .CanvasWheel { dy: -1.0 }, mut cmds)
+        assert state.layout.zoom > z0
+
+        // Double-click on a filtered subgraph node expands neighbors directly from the canvas
+        explorer_on(mut state, .RunPreset("MATCH (p:Person {name: 'Keanu Reeves'}) RETURN p"), mut cmds)
+        assert state.layout.nodes.len() == 1
+        let kx = state.layout.nodes[0].x
+        let ky = state.layout.nodes[0].y
+        let k_sc = world_to_canvas(state.layout, kx, ky, CANVAS_W, CANVAS_H)
+        explorer_on(mut state, .CanvasDown { x: k_sc.x, y: k_sc.y, clicks: 2 }, mut cmds)
+        assert state.layout.nodes.len() > 1
+
+        // Entity picker search & tab switching work without truncation
+        explorer_on(mut state, .SwitchPickerTab(.Rels), mut cmds)
+        assert state.picker_tab == .Rels
+        explorer_on(mut state, .SetEntityFilter("ACTED"), mut cmds)
+        assert state.entity_filter == "ACTED"
+    }
+}
+
+test "TC-UI-007 QA #4 & #5: Pretty-printed horizontal-pannable JSON/Table views and non-destructive preview vs live DB" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = neo4blood.adapters.DatabaseEngine.open("/uidb7", "neo4j")?
+        let _ = db.execute_autocommit("CREATE (u:User {name: 'Existing Production Node'})", [])?
+        let state = ExplorerState.new(move db)
+        let cmds = ui.Cmds.new<ExplorerMsg>()
+
+        assert state.db.store.live_node_count() == 1
+        assert !state.is_preview()
+
+        // Clicking Preview Movies Sample must NOT write to the live DB
+        explorer_on(mut state, .PreviewMoviesSample, mut cmds)
+        assert state.is_preview()
+        assert state.layout.nodes.len() == 15
+        assert state.db.store.live_node_count() == 1
+
+        // JSON is pretty-printed multi-line and supports horizontal panning
+        assert state.json_lines.len() > 20
+        explorer_on(mut state, .PanHorizRight, mut cmds)
+        assert state.horiz_offset == 24
+        explorer_on(mut state, .PanHorizRight, mut cmds)
+        assert state.horiz_offset == 48
+        explorer_on(mut state, .PanHorizLeft, mut cmds)
+        assert state.horiz_offset == 24
+        explorer_on(mut state, .PanHorizReset, mut cmds)
+        assert state.horiz_offset == 0
+
+        // Exiting preview returns cleanly to the untouched 1-node live DB
+        explorer_on(mut state, .ExitPreviewMode, mut cmds)
+        assert !state.is_preview()
+        assert state.db.store.live_node_count() == 1
+        assert state.layout.nodes.len() == 1
     }
 }
