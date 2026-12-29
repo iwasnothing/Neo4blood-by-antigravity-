@@ -24,7 +24,7 @@
   - **3-Pane Neo4j Explorer Layout**:
     - **Top Bar**: Editable Cypher query `v.field`, `Run Cypher` button, preset query chips (`All Graph` with no `LIMIT` cap, `Actors & Movies`, `Directors`, adaptive `Shortest Path` that auto-selects connected live nodes such as `Tom Hanks <-> Keanu Reeves`, and `Cast Counts`), non-destructive in-memory `Preview Movies Sample` mode (with `Return to Live DB` and explicit `Write Sample to DB` controls so your persistent DB is never modified unintentionally), live node/rel counters, and dismissible GQL error banner.
     - **Left Schema Sidebar**: Scrollable clickable Node Label chips (color-coded with live counts), Relationship Type chips, Property Keys, Constraints, and Recent Queries history.
-    - **Center Stage**: Switchable **Graph** (multi-layer batched native GPU `ui.canvas.Ctx` force-directed layout rendering 171+ nodes / 253+ rels with zero dropped strokes, curved Bezier edges, solid directional arrowheads, anti-aliased circular node discs, selection halos, neighbor spotlighting, **direct canvas click-to-select, double-click-to-expand, drag-to-move/pan, and scroll-to-zoom**, plus a full unfiltered searchable Nodes/Rels grid), **Table** (aligned multi-column grid with compact entity formatting and horizontal pan controls), and **JSON** (pretty-printed multi-line output with line numbers and horizontal pan controls) views.
+    - **Center Stage**: Switchable **Graph** (multi-layer batched native GPU `ui.canvas.Ctx` force-directed layout rendering 171+ nodes / 253+ rels with zero dropped strokes, curved Bezier edges, solid directional arrowheads, anti-aliased circular node discs, selection halos, neighbor spotlighting, **direct canvas click-to-select, 500 ms double-click-to-expand with live top-bar stats sync, drag-to-move/pan, and scroll-to-zoom**, plus a full unfiltered searchable Nodes/Rels grid), **Table** (aligned monospace sheet with compact entity formatting, unified whole-row clamped horizontal panning, and `Cols X–Y / Total` indicator), and **JSON** (pretty-printed multi-line output with line numbers and clamped horizontal pan controls) views.
     - **Right Property Inspector Drawer**: Inspect selected node/relationship `id`, `elementId`, labels/type, and properties; trigger live in-process `Expand`, `Center`, `Hide`, and per-label color swatches.
 
 > **Pre-Alpha Security Cutline:** Because Blood v0.0.26's native TLS/crypto packages are unaudited, `neo4blood serve` binds plaintext locally (`127.0.0.1`) by default and implements Basic Auth metadata verification while delegating production TLS termination to an external reverse proxy (e.g., Envoy, Caddy, or Nginx). See [sdd/06-deferred-and-cutlines.md](sdd/06-deferred-and-cutlines.md) for details and deferred JVM-only modules.
@@ -122,8 +122,8 @@ blood build neo4blood.main -o ./neo4blood
 | :--- | :--- |
 | `blood check` (types, ownership, refinements, effects) | Pass |
 | `blood lint` (static analysis & zero unwired exports) | Pass (0 warnings / 0 errors) |
-| `blood test` (unit, golden, `MemFs` torn-WAL recovery, 3 `std.Tape` property tests, 2 `pkg/verify` proofs, 7 headless `pkg/ui` GPU canvas & interactive Explorer tests) | Pass (33 / 33) |
-| `blood build` (`./neo4blood` native binary with `pkg/ui` embedded) | Pass |
+| `blood test` (unit, golden, `MemFs` torn-WAL recovery, 3 `std.Tape` property tests, 2 `pkg/verify` proofs, 7 headless `pkg/ui` GPU canvas, 500 ms double-click & clamped pan tests) | Pass (33 / 33) |
+| `blood build` (`./neo4blood` 2.2 MB native binary with `pkg/ui` embedded) | Pass |
 | Live Bolt v5.4 TCP handshake + `HELLO`/`LOGON`/`RUN`/`PULL`/`GOODBYE` | Pass |
 | Live headless HTTP Query API v2, `tx/commit` & WAL restart durability | Pass |
 
