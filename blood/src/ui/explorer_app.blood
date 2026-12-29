@@ -1,6 +1,10 @@
 namespace neo4blood.ui_app
 
 pub const ALL_GRAPH_QUERY: str = "MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m"
+pub const DOUBLE_CLICK_MS: u64 = 500
+pub const TABLE_VIEW_CHARS: u64 = 90
+pub const JSON_VIEW_CHARS: u64 = 86
+pub const HORIZ_PAN_STEP: u64 = 16
 
 @derive(Copy, Eq, Show)
 pub enum ViewMode {
@@ -35,7 +39,7 @@ pub enum ExplorerMsg {
     FocusSelected,
     HideSelected,
     SetLabelColor { label: str, rgb: u32 },
-    CanvasDown { x: f32, y: f32, clicks: u32 },
+    CanvasDown { x: f32, y: f32, clicks: u32, time_ns: u64 },
     CanvasMove { x: f32, y: f32 },
     CanvasUp,
     CanvasWheel { dy: f32 },
@@ -71,9 +75,15 @@ pub struct ExplorerState {
     pub prop_keys: Vec<str>,
     pub fields: Vec<str>,
     pub rows: Vec<Vec<neo4blood.core.CypherValue>>,
+    pub table_header: str,
+    pub table_rows: Vec<str>,
+    pub table_max_width: u64,
     pub last_json: str,
     pub json_lines: Vec<str>,
+    pub json_max_width: u64,
     pub horiz_offset: u64,
+    pub last_click_node_id: Option<i64>,
+    pub last_click_time_ns: u64,
     pub status_line: str,
     pub error_banner: Option<str>,
     pub history: Vec<str>,
@@ -94,9 +104,15 @@ pub fn ExplorerState.new(move db: neo4blood.adapters.DatabaseEngine) -> Explorer
         prop_keys: [],
         fields: [],
         rows: [],
+        table_header: "",
+        table_rows: [],
+        table_max_width: 0,
         last_json: "{}",
         json_lines: ["{}"],
+        json_max_width: 2,
         horiz_offset: 0,
+        last_click_node_id: .None,
+        last_click_time_ns: 0,
         status_line: "Ready — run a Cypher query or click Preview Movies Sample",
         error_banner: .None,
         history: [],
@@ -271,6 +287,104 @@ priv fn format_cell_compact(v: neo4blood.core.CypherValue) -> str {
     }
 }
 
+priv fn utf8_char_len(s: str) -> u64 {
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        pos += dec.len
+        n += 1
+    }
+    n
+}
+
+priv fn pad_right_chars(s: str, width: u64) -> str {
+    let cur = utf8_char_len(s)
+    if cur >= width {
+        return s.clone()
+    }
+    let out = s.clone()
+    let rem = width - cur
+    for _ in 0..rem {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn rebuild_formatted_views(mut s: ExplorerState) {
+    s.table_rows.clear()
+    if s.fields.is_empty() {
+        s.table_header = ""
+        s.table_max_width = 0
+    } else {
+        let col_count = s.fields.len()
+        let widths: Vec<u64> = []
+        for fi in 0..col_count {
+            let flen = utf8_char_len(s.fields[fi])
+            widths.push(if flen < 6 { 6u64 } else { flen })
+        }
+        // Pre-format every cell once to compute exact column widths
+        let formatted_grid: Vec<Vec<str>> = []
+        for ri in 0..s.rows.len() {
+            let frow: Vec<str> = []
+            for ci in 0..col_count {
+                let cell = if ci < s.rows[ri].len() { format_cell_compact(s.rows[ri][ci]) } else { "" }
+                let clen = utf8_char_len(cell)
+                if clen > widths[ci] {
+                    widths[ci] = clen
+                }
+                frow.push(move cell)
+            }
+            formatted_grid.push(move frow)
+        }
+        let hdr = ""
+        for fi in 0..col_count {
+            if fi > 0 { hdr.push(" │ ") }
+            hdr.push(pad_right_chars(s.fields[fi], widths[fi]))
+        }
+        s.table_max_width = utf8_char_len(hdr)
+        s.table_header = move hdr
+        for ri in 0..formatted_grid.len() {
+            let line = ""
+            for ci in 0..col_count {
+                if ci > 0 { line.push(" │ ") }
+                line.push(pad_right_chars(formatted_grid[ri][ci], widths[ci]))
+            }
+            s.table_rows.push(move line)
+        }
+    }
+    let jmax: u64 = 0
+    for jl in s.json_lines {
+        let l = utf8_char_len(jl)
+        if l > jmax { jmax = l }
+    }
+    s.json_max_width = jmax
+}
+
+pub fn max_horiz_offset(s: ExplorerState) -> u64 {
+    match s.view_mode {
+        .Table => if s.table_max_width > TABLE_VIEW_CHARS { s.table_max_width - TABLE_VIEW_CHARS } else { 0 }
+        .Json => if s.json_max_width > JSON_VIEW_CHARS { s.json_max_width - JSON_VIEW_CHARS } else { 0 }
+        .Graph => 0
+    }
+}
+
+priv fn expand_node_in_place(mut s: ExplorerState, nid: i64) {
+    let store = active_store_copy(s)
+    let eg = neo4blood.core.expand_node_graph(store, nid, 100)
+    let before_n = s.layout.nodes.len()
+    let before_r = s.layout.rels.len()
+    s.layout.load_graph(eg, false, mut s.label_colors)
+    s.layout.selected_node_id = .Some(nid)
+    s.layout.selected_rel_id = .None
+    let nc = s.layout.nodes.len()
+    let rc = s.layout.rels.len()
+    let added_n = nc - before_n
+    let added_r = rc - before_r
+    let mode_tag = if s.is_preview() { "[PREVIEW] " } else { "" }
+    s.status_line = "$mode_tag$nc nodes · $rc rels · expanded #$nid (+$added_n nodes, +$added_r rels)"
+}
+
 priv fn slice_horizontal_window(s: str, offset: u64, max_chars: u64) -> str {
     // Operate safely on UTF-8 char boundaries
     let total_chars: u64 = 0
@@ -300,6 +414,8 @@ pub fn ExplorerState.run_cypher(mut s: ExplorerState, stmt: str) needs { std.sys
     s.query_text = clean.clone()
     s.error_banner = .None
     s.horiz_offset = 0
+    s.last_click_node_id = .None
+    s.last_click_time_ns = 0
     let t0 = std.sys.Clock.now()
     let qres = if s.preview_store is .Some(ps) {
         let working = ps.clone()
@@ -325,6 +441,7 @@ pub fn ExplorerState.run_cypher(mut s: ExplorerState, stmt: str) needs { std.sys
             s.rows = res.rows.clone()
             s.last_json = format_query_json(res, eg)
             s.json_lines = s.last_json.lines()
+            rebuild_formatted_views(mut s)
             s.layout.load_graph(eg, true, mut s.label_colors)
             s.refresh_schema_state()
             let nc = s.layout.nodes.len()
@@ -368,6 +485,8 @@ pub fn explorer_on(mut s: ExplorerState, move msg: ExplorerMsg, mut cmds: ui.Cmd
         .ExitPreviewMode => {
             s.preview_store = .None
             s.error_banner = .None
+            s.last_click_node_id = .None
+            s.last_click_time_ns = 0
             s.refresh_schema_state()
             if s.db.store.live_node_count() > 0 {
                 s.run_cypher(ALL_GRAPH_QUERY)
@@ -375,8 +494,13 @@ pub fn explorer_on(mut s: ExplorerState, move msg: ExplorerMsg, mut cmds: ui.Cmd
                 s.layout = GraphLayout.empty()
                 s.fields.clear()
                 s.rows.clear()
+                s.table_header = ""
+                s.table_rows.clear()
+                s.table_max_width = 0
                 s.last_json = "{}"
                 s.json_lines = ["{}"]
+                s.json_max_width = 2
+                s.horiz_offset = 0
                 s.status_line = "Returned to live DB (empty)"
             }
         }
@@ -416,14 +540,7 @@ pub fn explorer_on(mut s: ExplorerState, move msg: ExplorerMsg, mut cmds: ui.Cmd
         }
         .ExpandSelected => {
             if s.layout.selected_node_id is .Some(nid) {
-                let store = active_store_copy(s)
-                let eg = neo4blood.core.expand_node_graph(store, nid, 100)
-                let before_n = s.layout.nodes.len()
-                let before_r = s.layout.rels.len()
-                s.layout.load_graph(eg, false, mut s.label_colors)
-                let added_n = s.layout.nodes.len() - before_n
-                let added_r = s.layout.rels.len() - before_r
-                s.status_line = "Expanded #$nid: +$added_n nodes, +$added_r rels (${s.layout.nodes.len()} total)"
+                expand_node_in_place(mut s, nid)
             }
         }
         .FocusSelected => {
@@ -434,7 +551,8 @@ pub fn explorer_on(mut s: ExplorerState, move msg: ExplorerMsg, mut cmds: ui.Cmd
         .HideSelected => {
             if s.layout.selected_node_id is .Some(nid) {
                 s.layout.hide_node(nid)
-                s.status_line = "Hid node #$nid (${s.layout.nodes.len()} visible)"
+                let mode_tag = if s.is_preview() { "[PREVIEW] " } else { "" }
+                s.status_line = "$mode_tag${s.layout.nodes.len()} nodes · ${s.layout.rels.len()} rels · hid #$nid"
             }
         }
         .SetLabelColor { label, rgb } => {
@@ -450,34 +568,54 @@ pub fn explorer_on(mut s: ExplorerState, move msg: ExplorerMsg, mut cmds: ui.Cmd
                 s.label_colors.push(LabelColorEntry { label: label, rgb: rgb })
             }
         }
-        .CanvasDown { x, y, clicks } => {
+        .CanvasDown { x, y, clicks, time_ns } => {
             s.layout.last_ptr_x = x
             s.layout.last_ptr_y = y
+            let now_ns = if time_ns > 0 { time_ns } else { std.sys.Clock.now() }
             if s.layout.hit_test_node(x, y, CANVAS_W, CANVAS_H) is .Some(nid) {
-                s.layout.selected_node_id = .Some(nid)
-                s.layout.selected_rel_id = .None
-                s.layout.drag_node_id = .Some(nid)
-                s.layout.panning = false
-                if clicks >= 2 {
-                    let store = active_store_copy(s)
-                    let eg = neo4blood.core.expand_node_graph(store, nid, 100)
-                    s.layout.load_graph(eg, false, mut s.label_colors)
+                let is_double = if clicks >= 2 {
+                    true
+                } else if s.last_click_node_id == .Some(nid) && s.last_click_time_ns > 0 && now_ns > s.last_click_time_ns {
+                    (now_ns - s.last_click_time_ns) <= DOUBLE_CLICK_MS * 1_000_000
+                } else {
+                    false
+                }
+                if is_double {
+                    s.last_click_node_id = .None
+                    s.last_click_time_ns = 0
+                    s.layout.drag_node_id = .None
+                    s.layout.panning = false
+                    expand_node_in_place(mut s, nid)
+                } else {
                     s.layout.selected_node_id = .Some(nid)
+                    s.layout.selected_rel_id = .None
+                    s.layout.drag_node_id = .Some(nid)
+                    s.layout.panning = false
+                    s.last_click_node_id = .Some(nid)
+                    s.last_click_time_ns = now_ns
                 }
             } else if s.layout.hit_test_rel(x, y, CANVAS_W, CANVAS_H) is .Some(rid) {
                 s.layout.selected_rel_id = .Some(rid)
                 s.layout.selected_node_id = .None
                 s.layout.drag_node_id = .None
                 s.layout.panning = false
+                s.last_click_node_id = .None
+                s.last_click_time_ns = 0
             } else {
                 s.layout.selected_node_id = .None
                 s.layout.selected_rel_id = .None
                 s.layout.drag_node_id = .None
                 s.layout.panning = true
+                s.last_click_node_id = .None
+                s.last_click_time_ns = 0
             }
         }
         .CanvasMove { x, y } => {
             if s.layout.drag_node_id is .Some(nid) {
+                if std.f32.hypot(x - s.layout.last_ptr_x, y - s.layout.last_ptr_y) > 4.0 {
+                    s.last_click_node_id = .None
+                    s.last_click_time_ns = 0
+                }
                 s.layout.move_node_to_screen(nid, x, y, CANVAS_W, CANVAS_H)
             } else if s.layout.panning {
                 s.layout.pan_x += x - s.layout.last_ptr_x
@@ -510,10 +648,12 @@ pub fn explorer_on(mut s: ExplorerState, move msg: ExplorerMsg, mut cmds: ui.Cmd
             s.layout.step_physics(20)
         }
         .PanHorizLeft => {
-            s.horiz_offset = if s.horiz_offset >= 24 { s.horiz_offset - 24 } else { 0 }
+            s.horiz_offset = if s.horiz_offset >= HORIZ_PAN_STEP { s.horiz_offset - HORIZ_PAN_STEP } else { 0 }
         }
         .PanHorizRight => {
-            s.horiz_offset += 24
+            let cap = max_horiz_offset(s)
+            let next = s.horiz_offset + HORIZ_PAN_STEP
+            s.horiz_offset = if next < cap { next } else { cap }
         }
         .PanHorizReset => {
             s.horiz_offset = 0
@@ -810,7 +950,7 @@ priv fn draw_center_stage(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
         border_w: 1.0,
         pad: ui.Insets.xy(8.0, 6.0),
         color: .Some(ui.Color.from_rgb(0x38BDF8u32, 1.0)),
-        font: ui.Font.sized(12.0, ui.FACE_BOLD),
+        font: ui.Font.sized(11.5, ui.FACE_MONO),
     })
     let mono_st = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(0xE2E8F0u32, 1.0)),
@@ -858,7 +998,7 @@ priv fn draw_center_stage(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
                 }
                 v.on_input(|move ev| {
                     match ev.kind {
-                        .Down { button: .Left, clicks } => ui.Reply.Send(ExplorerMsg.CanvasDown { x: ev.x, y: ev.y, clicks: clicks })
+                        .Down { button: .Left, clicks } => ui.Reply.Send(ExplorerMsg.CanvasDown { x: ev.x, y: ev.y, clicks: clicks, time_ns: ev.time_ns })
                         .Move => ui.Reply.Send(ExplorerMsg.CanvasMove { x: ev.x, y: ev.y })
                         .Up { button: .Left } => ui.Reply.Send(ExplorerMsg.CanvasUp)
                         .Cancel => ui.Reply.Send(ExplorerMsg.CanvasUp)
@@ -936,51 +1076,41 @@ priv fn draw_center_stage(s: ExplorerState, mut v: ui.View<ExplorerMsg>) {
                 }
             }
             .Table => {
-                // Horizontal pan toolbar so wide table cells never truncate or break awkwardly
+                // Unified whole-table horizontal viewport panning (header + all columns scroll together, clamped at table_max_width)
+                let end_col = if s.horiz_offset + TABLE_VIEW_CHARS < s.table_max_width { s.horiz_offset + TABLE_VIEW_CHARS } else { s.table_max_width }
                 v.row("tbl_nav", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                     v.button_styled("tbl_l", "◀ Pan Left", tab_idle, .PanHorizLeft)
                     v.button_styled("tbl_r", "Pan Right ▶", tab_idle, .PanHorizRight)
                     v.button_styled("tbl_0", "Reset Pan", tab_idle, .PanHorizReset)
-                    v.text("tbl_off", "Horizontal offset: ${s.horiz_offset} chars · ${s.rows.len()} rows", muted_st)
+                    v.text("tbl_off", "Cols ${s.horiz_offset}–$end_col / ${s.table_max_width} · ${s.rows.len()} rows", muted_st)
                 }
                 v.scroll("table_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
                     if s.fields.is_empty() {
                         v.text("tbl_empty", "No tabular columns returned.", muted_st)
                     } else {
-                        let col_count = s.fields.len()
-                        let col_max: u64 = if col_count <= 1 { 88 } else if col_count == 2 { 44 } else if col_count == 3 { 30 } else { 22 }
-                        let tracks: Vec<ui.GridTrack> = []
-                        for _ in 0..col_count { tracks.push(.Fr { n: 1.0 }) }
-                        v.grid("tbl_hdr_grid", ui.Box { w: .Fill, gap: 2.0 }, tracks.view_of()) { mut v =>
-                            for fi in 0..col_count {
-                                v.text("th_$fi", s.fields[fi], tbl_hdr_st)
-                            }
-                        }
-                        for ri in 0..s.rows.len() {
+                        let hdr_win = slice_horizontal_window(s.table_header, s.horiz_offset, TABLE_VIEW_CHARS)
+                        v.text("tbl_hdr", if hdr_win.is_empty() { " " } else { hdr_win }, tbl_hdr_st)
+                        for ri in 0..s.table_rows.len() {
                             let rst = if (ri % 2) == 0 { row_even_st } else { row_odd_st }
-                            v.grid("tbl_r_$ri", ui.Box { w: .Fill, gap: 2.0 }, tracks.view_of()) { mut v =>
-                                for ci in 0..s.rows[ri].len() {
-                                    let full_cell = format_cell_compact(s.rows[ri][ci])
-                                    let win = slice_horizontal_window(full_cell, s.horiz_offset, col_max)
-                                    v.text("tc_${ri}_${ci}", if win.is_empty() { " " } else { win }, rst)
-                                }
-                            }
+                            let win = slice_horizontal_window(s.table_rows[ri], s.horiz_offset, TABLE_VIEW_CHARS)
+                            v.text("tr_$ri", if win.is_empty() { " " } else { win }, rst)
                         }
                     }
                 }
             }
             .Json => {
-                // Pretty-printed line-by-line JSON with horizontal pan controls
+                // Pretty-printed line-by-line JSON with clamped horizontal pan controls
+                let j_end = if s.horiz_offset + JSON_VIEW_CHARS < s.json_max_width { s.horiz_offset + JSON_VIEW_CHARS } else { s.json_max_width }
                 v.row("json_nav", ui.Box { gap: 6.0, align: .Center }) { mut v =>
                     v.button_styled("json_l", "◀ Pan Left", tab_idle, .PanHorizLeft)
                     v.button_styled("json_r", "Pan Right ▶", tab_idle, .PanHorizRight)
                     v.button_styled("json_0", "Reset Pan", tab_idle, .PanHorizReset)
-                    v.text("json_off", "Horizontal offset: ${s.horiz_offset} chars · ${s.json_lines.len()} lines", muted_st)
+                    v.text("json_off", "Cols ${s.horiz_offset}–$j_end / ${s.json_max_width} · ${s.json_lines.len()} lines", muted_st)
                 }
                 v.scroll("json_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: canvas_frame }) { mut v =>
                     let line_cap = if s.json_lines.len() > 400 { 400u64 } else { s.json_lines.len() }
                     for li in 0..line_cap {
-                        let win = slice_horizontal_window(s.json_lines[li], s.horiz_offset, 86)
+                        let win = slice_horizontal_window(s.json_lines[li], s.horiz_offset, JSON_VIEW_CHARS)
                         let line_num = li + 1
                         v.text("jl_$li", "$line_num | $win", mono_st)
                     }

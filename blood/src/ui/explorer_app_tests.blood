@@ -191,7 +191,7 @@ test "TC-UI-006 QA #3: Direct canvas click, double-click expand, drag, wheel zoo
         let sc = world_to_canvas(state.layout, orig_x, orig_y, CANVAS_W, CANVAS_H)
 
         // Single-click directly on the canvas selects that node
-        explorer_on(mut state, .CanvasDown { x: sc.x, y: sc.y, clicks: 1 }, mut cmds)
+        explorer_on(mut state, .CanvasDown { x: sc.x, y: sc.y, clicks: 1, time_ns: 1_000_000_000u64 }, mut cmds)
         assert state.layout.selected_node_id == .Some(tid)
         assert state.layout.drag_node_id == .Some(tid)
 
@@ -208,14 +208,27 @@ test "TC-UI-006 QA #3: Direct canvas click, double-click expand, drag, wheel zoo
         explorer_on(mut state, .CanvasWheel { dy: -1.0 }, mut cmds)
         assert state.layout.zoom > z0
 
-        // Double-click on a filtered subgraph node expands neighbors directly from the canvas
+        // Double-click via two single clicks 250ms apart (even with OS clicks == 1!) expands neighbors AND syncs status_line
         explorer_on(mut state, .RunPreset("MATCH (p:Person {name: 'Keanu Reeves'}) RETURN p"), mut cmds)
         assert state.layout.nodes.len() == 1
+        assert state.status_line.contains("1 nodes · 0 rels")
         let kx = state.layout.nodes[0].x
         let ky = state.layout.nodes[0].y
         let k_sc = world_to_canvas(state.layout, kx, ky, CANVAS_W, CANVAS_H)
-        explorer_on(mut state, .CanvasDown { x: k_sc.x, y: k_sc.y, clicks: 2 }, mut cmds)
-        assert state.layout.nodes.len() > 1
+        // Slow clicks (650ms apart) should NOT expand
+        explorer_on(mut state, .CanvasDown { x: k_sc.x, y: k_sc.y, clicks: 1, time_ns: 2_000_000_000u64 }, mut cmds)
+        explorer_on(mut state, .CanvasUp, mut cmds)
+        explorer_on(mut state, .CanvasDown { x: k_sc.x, y: k_sc.y, clicks: 1, time_ns: 2_650_000_000u64 }, mut cmds)
+        explorer_on(mut state, .CanvasUp, mut cmds)
+        assert state.layout.nodes.len() == 1
+        // Normal human double-click (250ms after previous click, within 500ms window) DOES expand & updates stats!
+        explorer_on(mut state, .CanvasDown { x: k_sc.x, y: k_sc.y, clicks: 1, time_ns: 2_900_000_000u64 }, mut cmds)
+        explorer_on(mut state, .CanvasUp, mut cmds)
+        let expanded_n = state.layout.nodes.len()
+        let expanded_r = state.layout.rels.len()
+        assert expanded_n > 1
+        assert expanded_r > 0
+        assert state.status_line.contains("$expanded_n nodes · $expanded_r rels")
 
         // Entity picker search & tab switching work without truncation
         explorer_on(mut state, .SwitchPickerTab(.Rels), mut cmds)
@@ -225,7 +238,7 @@ test "TC-UI-006 QA #3: Direct canvas click, double-click expand, drag, wheel zoo
     }
 }
 
-test "TC-UI-007 QA #4 & #5: Pretty-printed horizontal-pannable JSON/Table views and non-destructive preview vs live DB" {
+test "TC-UI-007 QA #4 & #5: Unified clamped Table/JSON horizontal panning and non-destructive preview vs live DB" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed } {
         let db = neo4blood.adapters.DatabaseEngine.open("/uidb7", "neo4j")?
         let _ = db.execute_autocommit("CREATE (u:User {name: 'Existing Production Node'})", [])?
@@ -241,16 +254,34 @@ test "TC-UI-007 QA #4 & #5: Pretty-printed horizontal-pannable JSON/Table views 
         assert state.layout.nodes.len() == 15
         assert state.db.store.live_node_count() == 1
 
-        // JSON is pretty-printed multi-line and supports horizontal panning
-        assert state.json_lines.len() > 20
-        explorer_on(mut state, .PanHorizRight, mut cmds)
-        assert state.horiz_offset == 24
-        explorer_on(mut state, .PanHorizRight, mut cmds)
-        assert state.horiz_offset == 48
-        explorer_on(mut state, .PanHorizLeft, mut cmds)
-        assert state.horiz_offset == 24
+        // Table view: preformatted aligned rows never blank out on Pan Right and clamp cleanly at max_horiz_offset
+        explorer_on(mut state, .SwitchView(.Table), mut cmds)
+        assert state.table_rows.len() == state.rows.len()
+        assert state.table_max_width > 0
+        let tbl_cap = max_horiz_offset(state)
+        for _ in 0..10 {
+            explorer_on(mut state, .PanHorizRight, mut cmds)
+        }
+        assert state.horiz_offset == tbl_cap
+        // Even at maximum horizontal pan, header and every row still show non-empty aligned content!
+        let hdr_end = slice_horizontal_window(state.table_header, state.horiz_offset, TABLE_VIEW_CHARS)
+        let row0_end = slice_horizontal_window(state.table_rows[0], state.horiz_offset, TABLE_VIEW_CHARS)
+        assert !hdr_end.trim().is_empty()
+        assert !row0_end.trim().is_empty()
         explorer_on(mut state, .PanHorizReset, mut cmds)
         assert state.horiz_offset == 0
+
+        // JSON view: pretty-printed multi-line and clamped horizontal panning
+        explorer_on(mut state, .SwitchView(.Json), mut cmds)
+        assert state.json_lines.len() > 20
+        let json_cap = max_horiz_offset(state)
+        explorer_on(mut state, .PanHorizRight, mut cmds)
+        assert state.horiz_offset <= json_cap
+        if json_cap >= HORIZ_PAN_STEP {
+            assert state.horiz_offset == HORIZ_PAN_STEP
+            explorer_on(mut state, .PanHorizLeft, mut cmds)
+            assert state.horiz_offset == 0
+        }
 
         // Exiting preview returns cleanly to the untouched 1-node live DB
         explorer_on(mut state, .ExitPreviewMode, mut cmds)
