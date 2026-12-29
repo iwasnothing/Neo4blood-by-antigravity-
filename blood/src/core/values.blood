@@ -1,0 +1,477 @@
+namespace neo4blood.core
+
+@derive(Copy, Eq, Show)
+pub enum Equality {
+    True,
+    False,
+    Undefined,
+}
+
+@derive(Eq, Show)
+pub struct PropEntry {
+    pub key: str,
+    pub value: CypherValue,
+}
+
+@derive(Eq, Show)
+pub struct NodeValue {
+    pub id: i64,
+    pub element_id: str,
+    pub labels: Vec<str>,
+    pub props: Vec<PropEntry>,
+}
+
+@derive(Eq, Show)
+pub struct RelValue {
+    pub id: i64,
+    pub element_id: str,
+    pub rel_type: str,
+    pub start_id: i64,
+    pub end_id: i64,
+    pub start_element_id: str,
+    pub end_element_id: str,
+    pub props: Vec<PropEntry>,
+}
+
+@derive(Eq, Show)
+pub struct PathValue {
+    pub nodes: Vec<NodeValue>,
+    pub rels: Vec<RelValue>,
+}
+
+@derive(Eq, Show)
+pub enum CypherValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Bytes(Vec<u8>),
+    List(Vec<CypherValue>),
+    Map(Vec<PropEntry>),
+    Node(NodeValue),
+    Rel(RelValue),
+    Path(PathValue),
+}
+
+pub fn format_element_id(db_uuid: str, entity_id: i64) -> str {
+    "4:$db_uuid:$entity_id"
+}
+
+pub fn and3(a: Equality, b: Equality) -> Equality {
+    match (a, b) {
+        (.False, _) => .False
+        (_, .False) => .False
+        (.True, .True) => .True
+        _ => .Undefined
+    }
+}
+
+pub fn or3(a: Equality, b: Equality) -> Equality {
+    match (a, b) {
+        (.True, _) => .True
+        (_, .True) => .True
+        (.False, .False) => .False
+        _ => .Undefined
+    }
+}
+
+pub fn not3(a: Equality) -> Equality {
+    match a {
+        .True => .False
+        .False => .True
+        .Undefined => .Undefined
+    }
+}
+
+pub fn xor3(a: Equality, b: Equality) -> Equality {
+    match (a, b) {
+        (.Undefined, _) => .Undefined
+        (_, .Undefined) => .Undefined
+        (.True, .False) => .True
+        (.False, .True) => .True
+        _ => .False
+    }
+}
+
+priv fn is_nan_f64(x: f64) -> bool {
+    x != x
+}
+
+pub fn map_lookup(entries: Vec<PropEntry>, key: str) -> Option<CypherValue> {
+    for e in entries {
+        if e.key == key {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn map_set(mut entries: Vec<PropEntry>, key: str, move val: CypherValue) {
+    if val is .Null {
+        map_remove(mut entries, key)
+        return
+    }
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            entries[i] = PropEntry { key: key.clone(), value: move val }
+            return
+        }
+    }
+    entries.push(PropEntry { key: key.clone(), value: move val })
+}
+
+pub fn map_remove(mut entries: Vec<PropEntry>, key: str) {
+    let next: Vec<PropEntry> = []
+    for e in entries {
+        if e.key != key {
+            next.push(e.clone())
+        }
+    }
+    entries.clear()
+    for e in move next {
+        entries.push(move e)
+    }
+}
+
+pub fn cypher_eq(a: CypherValue, b: CypherValue) -> Equality {
+    if a is .Null || b is .Null {
+        return .Undefined
+    }
+    match (a, b) {
+        (.Bool(x), .Bool(y)) => if x == y { .True } else { .False }
+        (.Int(x), .Int(y)) => if x == y { .True } else { .False }
+        (.Float(x), .Float(y)) => {
+            if is_nan_f64(x) || is_nan_f64(y) {
+                .False
+            } else if x == y {
+                .True
+            } else {
+                .False
+            }
+        }
+        (.Int(x), .Float(y)) => {
+            if is_nan_f64(y) {
+                .False
+            } else if x.to_f64() == y {
+                .True
+            } else {
+                .False
+            }
+        }
+        (.Float(x), .Int(y)) => {
+            if is_nan_f64(x) {
+                .False
+            } else if x == y.to_f64() {
+                .True
+            } else {
+                .False
+            }
+        }
+        (.Str(x), .Str(y)) => if x == y { .True } else { .False }
+        (.Bytes(x), .Bytes(y)) => if x == y { .True } else { .False }
+        (.Node(x), .Node(y)) => if x.id == y.id { .True } else { .False }
+        (.Rel(x), .Rel(y)) => if x.id == y.id { .True } else { .False }
+        (.List(xs), .List(ys)) => {
+            if xs.len() != ys.len() {
+                return .False
+            }
+            let saw_undef = false
+            for i in 0..xs.len() {
+                match cypher_eq(xs[i], ys[i]) {
+                    .False => return .False
+                    .Undefined => saw_undef = true
+                    .True => {}
+                }
+            }
+            if saw_undef { .Undefined } else { .True }
+        }
+        (.Map(xs), .Map(ys)) => {
+            if xs.len() != ys.len() {
+                return .False
+            }
+            let saw_undef = false
+            for e in xs {
+                let found = map_lookup(ys, e.key)
+                match found {
+                    .None => return .False
+                    .Some(yv) => {
+                        match cypher_eq(e.value, yv) {
+                            .False => return .False
+                            .Undefined => saw_undef = true
+                            .True => {}
+                        }
+                    }
+                }
+            }
+            if saw_undef { .Undefined } else { .True }
+        }
+        (.Path(px), .Path(py)) => {
+            if px.nodes.len() != py.nodes.len() || px.rels.len() != py.rels.len() {
+                return .False
+            }
+            for i in 0..px.nodes.len() {
+                if px.nodes[i].id != py.nodes[i].id {
+                    return .False
+                }
+            }
+            for i in 0..px.rels.len() {
+                if px.rels[i].id != py.rels[i].id {
+                    return .False
+                }
+            }
+            .True
+        }
+        _ => .False
+    }
+}
+
+priv fn type_rank(v: CypherValue) -> u8 {
+    match v {
+        .Map(_) => 0
+        .Node(_) => 1
+        .Rel(_) => 2
+        .List(_) => 3
+        .Path(_) => 4
+        .Str(_) => 5
+        .Bytes(_) => 6
+        .Bool(_) => 7
+        .Int(_) => 8
+        .Float(_) => 8
+        .Null => 9
+    }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_f64_total(a: f64, b: f64) -> Ordering {
+    let a_nan = is_nan_f64(a)
+    let b_nan = is_nan_f64(b)
+    if a_nan && b_nan {
+        .Equal
+    } else if a_nan {
+        .Greater
+    } else if b_nan {
+        .Less
+    } else if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return .Less
+        } else if ba > bb {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn cypher_cmp(a: CypherValue, b: CypherValue) -> Ordering {
+    let ra = type_rank(a)
+    let rb = type_rank(b)
+    if ra < rb {
+        return .Less
+    }
+    if ra > rb {
+        return .Greater
+    }
+    match (a, b) {
+        (.Null, .Null) => .Equal
+        (.Bool(x), .Bool(y)) => {
+            if !x && y { .Less } else if x && !y { .Greater } else { .Equal }
+        }
+        (.Int(x), .Int(y)) => cmp_i64(x, y)
+        (.Float(x), .Float(y)) => cmp_f64_total(x, y)
+        (.Int(x), .Float(y)) => cmp_f64_total(x.to_f64(), y)
+        (.Float(x), .Int(y)) => cmp_f64_total(x, y.to_f64())
+        (.Str(x), .Str(y)) => cmp_str(x, y)
+        (.Node(x), .Node(y)) => cmp_i64(x.id, y.id)
+        (.Rel(x), .Rel(y)) => cmp_i64(x.id, y.id)
+        (.List(xs), .List(ys)) => {
+            let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+            for i in 0..n {
+                let c = cypher_cmp(xs[i], ys[i])
+                if c != .Equal {
+                    return c
+                }
+            }
+            if xs.len() < ys.len() {
+                .Less
+            } else if xs.len() > ys.len() {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        (.Map(xs), .Map(ys)) => {
+            if xs.len() < ys.len() {
+                .Less
+            } else if xs.len() > ys.len() {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        (.Bytes(xs), .Bytes(ys)) => {
+            let n = if xs.len() < ys.len() { xs.len() } else { ys.len() }
+            for i in 0..n {
+                if xs[i] < ys[i] {
+                    return .Less
+                } else if xs[i] > ys[i] {
+                    return .Greater
+                }
+            }
+            if xs.len() < ys.len() { .Less } else if xs.len() > ys.len() { .Greater } else { .Equal }
+        }
+        (.Path(px), .Path(py)) => {
+            if px.rels.len() < py.rels.len() { .Less } else if px.rels.len() > py.rels.len() { .Greater } else { .Equal }
+        }
+        _ => .Equal
+    }
+}
+
+pub fn escape_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            let hex = "0123456789abcdef"
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push_byte(hex.byte(hi))
+            out.push_byte(hex.byte(lo))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+    out.to_str() ?? "\"\""
+}
+
+pub fn props_to_json(props: Vec<PropEntry>) -> str {
+    let out = "{"
+    for i in 0..props.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(escape_json_str(props[i].key))
+        out.push(":")
+        out.push(value_to_json(props[i].value))
+    }
+    out.push("}")
+    out
+}
+
+pub fn labels_to_json(labels: Vec<str>) -> str {
+    let out = "["
+    for i in 0..labels.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(escape_json_str(labels[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn node_to_json(n: NodeValue) -> str {
+    "{\"id\":${n.id},\"elementId\":${escape_json_str(n.element_id)},\"labels\":${labels_to_json(n.labels)},\"properties\":${props_to_json(n.props)}}"
+}
+
+pub fn rel_to_json(r: RelValue) -> str {
+    "{\"id\":${r.id},\"elementId\":${escape_json_str(r.element_id)},\"type\":${escape_json_str(r.rel_type)},\"startNodeId\":${r.start_id},\"endNodeId\":${r.end_id},\"startNodeElementId\":${escape_json_str(r.start_element_id)},\"endNodeElementId\":${escape_json_str(r.end_element_id)},\"properties\":${props_to_json(r.props)}}"
+}
+
+pub fn value_to_json(v: CypherValue) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(n) => "$n"
+        .Float(f) => {
+            if is_nan_f64(f) {
+                "null"
+            } else {
+                "$f"
+            }
+        }
+        .Str(s) => escape_json_str(s)
+        .Bytes(bs) => {
+            let out = "["
+            for i in 0..bs.len() {
+                if i > 0 { out.push(",") }
+                let b = bs[i]
+                out.push("$b")
+            }
+            out.push("]")
+            out
+        }
+        .List(xs) => {
+            let out = "["
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                out.push(value_to_json(xs[i]))
+            }
+            out.push("]")
+            out
+        }
+        .Map(ps) => props_to_json(ps)
+        .Node(n) => node_to_json(n)
+        .Rel(r) => rel_to_json(r)
+        .Path(p) => {
+            let ns = "["
+            for i in 0..p.nodes.len() {
+                if i > 0 { ns.push(",") }
+                ns.push(node_to_json(p.nodes[i]))
+            }
+            ns.push("]")
+            let rs = "["
+            for i in 0..p.rels.len() {
+                if i > 0 { rs.push(",") }
+                rs.push(rel_to_json(p.rels[i]))
+            }
+            rs.push("]")
+            "{\"nodes\":$ns,\"relationships\":$rs}"
+        }
+    }
+}
+
+pub fn value_to_display(v: CypherValue) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(n) => "$n"
+        .Float(f) => "$f"
+        .Str(s) => s.clone()
+        _ => value_to_json(v)
+    }
+}

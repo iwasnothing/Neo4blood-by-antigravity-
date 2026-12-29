@@ -1,0 +1,146 @@
+namespace neo4blood.core
+
+@derive(Copy, Eq, Show)
+pub enum ConstraintKind {
+    NodePropertyUniqueness,
+    NodePropertyExistence,
+    RelPropertyExistence,
+}
+
+@derive(Eq, Show)
+pub struct IndexDef {
+    pub name: str,
+    pub label: str,
+    pub property_key: str,
+}
+
+@derive(Eq, Show)
+pub struct ConstraintDef {
+    pub name: str,
+    pub kind: ConstraintKind,
+    pub entity_token: str,
+    pub property_key: str,
+}
+
+@derive(Eq, Show)
+pub struct TokenRegistry {
+    pub names: Vec<str>,
+}
+
+pub fn TokenRegistry.new() -> TokenRegistry {
+    TokenRegistry { names: [] }
+}
+
+pub fn TokenRegistry.get_or_create(mut reg: TokenRegistry, name: str) -> u32 {
+    for i in 0..reg.names.len() {
+        if reg.names[i] == name {
+            return i.to_u32()
+        }
+    }
+    let id = reg.names.len().to_u32()
+    reg.names.push(name.clone())
+    id
+}
+
+pub fn TokenRegistry.lookup_id(reg: TokenRegistry, name: str) -> Option<u32> {
+    for i in 0..reg.names.len() {
+        if reg.names[i] == name {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+pub fn TokenRegistry.lookup_name(reg: TokenRegistry, id: u32) -> Option<str> {
+    let idx = id.to_u64()
+    if idx < reg.names.len() {
+        .Some(reg.names[idx].clone())
+    } else {
+        .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct SchemaCatalog {
+    pub labels: TokenRegistry,
+    pub rel_types: TokenRegistry,
+    pub prop_keys: TokenRegistry,
+    pub indexes: Vec<IndexDef>,
+    pub constraints: Vec<ConstraintDef>,
+}
+
+pub fn SchemaCatalog.new() -> SchemaCatalog {
+    SchemaCatalog {
+        labels: TokenRegistry.new(),
+        rel_types: TokenRegistry.new(),
+        prop_keys: TokenRegistry.new(),
+        indexes: [],
+        constraints: [],
+    }
+}
+
+pub fn SchemaCatalog.add_index(mut cat: SchemaCatalog, idx: IndexDef, if_not_exists: bool) fails { NeoError } {
+    for existing in cat.indexes {
+        if existing.name == idx.name || (existing.label == idx.label && existing.property_key == idx.property_key) {
+            if if_not_exists {
+                return
+            }
+            fail NeoError.constraint("Index already exists: ${idx.name}")
+        }
+    }
+    let _ = cat.labels.get_or_create(idx.label)
+    let _ = cat.prop_keys.get_or_create(idx.property_key)
+    cat.indexes.push(idx.clone())
+}
+
+pub fn SchemaCatalog.drop_index(mut cat: SchemaCatalog, name: str, if_exists: bool) fails { NeoError } {
+    let found = false
+    let next: Vec<IndexDef> = []
+    for idx in cat.indexes {
+        if idx.name == name {
+            found = true
+        } else {
+            next.push(idx.clone())
+        }
+    }
+    if !found {
+        if if_exists {
+            return
+        }
+        fail NeoError.not_found("Index not found: $name")
+    }
+    cat.indexes = move next
+}
+
+pub fn SchemaCatalog.add_constraint(mut cat: SchemaCatalog, con: ConstraintDef, if_not_exists: bool) fails { NeoError } {
+    for existing in cat.constraints {
+        if existing.name == con.name || (existing.kind == con.kind && existing.entity_token == con.entity_token && existing.property_key == con.property_key) {
+            if if_not_exists {
+                return
+            }
+            fail NeoError.constraint("Constraint already exists: ${con.name}")
+        }
+    }
+    let _ = cat.labels.get_or_create(con.entity_token)
+    let _ = cat.prop_keys.get_or_create(con.property_key)
+    cat.constraints.push(con.clone())
+}
+
+pub fn SchemaCatalog.drop_constraint(mut cat: SchemaCatalog, name: str, if_exists: bool) fails { NeoError } {
+    let found = false
+    let next: Vec<ConstraintDef> = []
+    for con in cat.constraints {
+        if con.name == name {
+            found = true
+        } else {
+            next.push(con.clone())
+        }
+    }
+    if !found {
+        if if_exists {
+            return
+        }
+        fail NeoError.not_found("Constraint not found: $name")
+    }
+    cat.constraints = move next
+}

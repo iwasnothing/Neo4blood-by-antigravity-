@@ -1,0 +1,35 @@
+{
+  "description": "Neo4j 3-valued Cypher equality and ordering golden matrix (from org.neo4j.values.Equality & AnyValueComparator)",
+  "equality_cases": [
+    { "lhs": null, "rhs": null, "expected": "Undefined" },
+    { "lhs": null, "rhs": 1, "expected": "Undefined" },
+    { "lhs": 42, "rhs": 42.0, "expected": "True" },
+    { "lhs": 42, "rhs": "42", "expected": "False" },
+    { "lhs": "neo4j", "rhs": "neo4j", "expected": "True" },
+    { "lhs": [1, null], "rhs": [2, 2], "expected": "False" },
+    { "lhs": [1, null], "rhs": [1, 2], "expected": "Undefined" },
+    { "lhs": [1, null], "rhs": [1, null], "expected": "Undefined" },
+    { "lhs": [1, 2], "rhs": [1.0, 2.0], "expected": "True" },
+    { "lhs": true, "rhs": false, "expected": "False" }
+  ],
+  "kleene_and": [
+    { "a": "True", "b": "Undefined", "expected": "Undefined" },
+    { "a": "False", "b": "Undefined", "expected": "False" },
+    { "a": "True", "b": "True", "expected": "True" }
+  ],
+  "kleene_or": [
+    { "a": "True", "b": "Undefined", "expected": "True" },
+    { "a": "False", "b": "Undefined", "expected": "Undefined" },
+    { "a": "False", "b": "False", "expected": "False" }
+  ],
+  "ascending_type_order": [
+    { "type": "Map", "sample": {} },
+    { "type": "List", "sample": [] },
+    { "type": "String", "sample": "a" },
+    { "type": "Boolean", "sample": false },
+    { "type": "Boolean", "sample": true },
+    { "type": "Number", "sample": -10 },
+    { "type": "Number", "sample": 3.5 },
+    { "type": "Null", "sample": null }
+  ]
+}

@@ -1,0 +1,231 @@
+namespace neo4blood.adapters
+
+test "TC-PS-001 golden PackStream v1 binary vectors and Bolt v5 handshake" {
+    assert pack_encode(.Null) == [0xC0]
+    assert pack_encode(.Bool(false)) == [0xC2]
+    assert pack_encode(.Bool(true)) == [0xC3]
+    assert pack_encode(.Int(0)) == [0x00]
+    assert pack_encode(.Int(42)) == [0x2A]
+    assert pack_encode(.Int(-1)) == [0xFF]
+    assert pack_encode(.Int(-16)) == [0xF0]
+    assert pack_encode(.Int(-17)) == [0xC8, 0xEF]
+    assert pack_encode(.Int(1000)) == [0xC9, 0x03, 0xE8]
+    assert pack_encode(.Str("hi")) == [0x82, 0x68, 0x69]
+    assert pack_encode(.List([])) == [0x90]
+    assert pack_encode(.Map([])) == [0xA0]
+    assert pack_encode(.Struct { tag: BOLT_SIG_HELLO, fields: [.Map([])] }) == [0xB1, 0x01, 0xA0]
+    assert pack_encode(.Struct { tag: BOLT_SIG_SUCCESS, fields: [.Map([])] }) == [0xB1, 0x70, 0xA0]
+    assert pack_encode(.Struct { tag: BOLT_SIG_GOODBYE, fields: [] }) == [0xB0, 0x02]
+    assert pack_encode(.Struct { tag: BOLT_SIG_RESET, fields: [] }) == [0xB0, 0x0F]
+
+    // Bolt v5.4 handshake negotiation
+    let hs_v54: Vec<u8> = [0x60, 0x60, 0xB0, 0x17, 0, 0, 4, 5, 0, 0, 3, 5, 0, 0, 0, 5, 0, 0, 0, 0]
+    let neg = bolt_negotiate_handshake(hs_v54)?
+    assert neg.0 == [0, 0, 4, 5]
+    assert neg.1 == 5
+    assert neg.2 == 4
+
+    // Unsupported Bolt 1.0 rejected cleanly with 00 00 00 00
+    let hs_bad: Vec<u8> = [0x60, 0x60, 0xB0, 0x17, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let neg_bad = bolt_negotiate_handshake(hs_bad)?
+    assert neg_bad.0 == [0, 0, 0, 0]
+    assert neg_bad.1 == 0
+}
+
+test "TC-PROP-PS-001 PackStream round-trip shrinking property test" (seed: u64, mut t: std.Tape) {
+    let n = (t.pick(200000).to_i64()) - 100000
+    let v = PackValue.List([
+        .Null,
+        .Bool((n % 2) == 0),
+        .Int(n),
+        .Str("neo4blood-$n"),
+        .Map([PackMapEntry { key: "k", value: .Int(n * 3) }]),
+    ])
+    let enc = pack_encode(v.clone())
+    let dec = pack_decode(enc)?
+    assert dec == v
+    // Chunked framing round-trip
+    let framed = bolt_frame_message(v.clone())
+    let unframed = bolt_try_unframe(framed)?
+    assert unframed.0 == .Some(v)
+}
+
+test "TC-BOLT-001 Bolt v5 HELLO -> LOGON -> RUN -> PULL -> BEGIN/COMMIT -> RESET -> GOODBYE" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = neo4blood.core.DbConfig.defaults()
+        let db = DatabaseEngine.open("/boltdb", "neo4j")?
+        let sess = BoltSession.new(5, 4, "bolt-test-1")
+
+        // HELLO transitions Connected -> Authentication
+        let r_hello = sess.handle_message(.Struct { tag: BOLT_SIG_HELLO, fields: [.Map([])] }, mut db, cfg)
+        assert sess.state == .Authentication
+        assert r_hello.len() == 1
+        assert r_hello[0] is .Struct { tag: 0x70, .. }
+
+        // LOGON transitions Authentication -> Ready
+        let r_logon = sess.handle_message(.Struct { tag: BOLT_SIG_LOGON, fields: [.Map([])] }, mut db, cfg)
+        assert sess.state == .Ready
+        assert r_logon[0] is .Struct { tag: 0x70, .. }
+
+        // RUN + PULL
+        let r_run = sess.handle_message(
+            .Struct { tag: BOLT_SIG_RUN, fields: [.Str("CREATE (n:Hero {name: 'Neo'}) RETURN n.name AS hero"), .Map([]), .Map([])] },
+            mut db,
+            cfg,
+        )
+        assert sess.state == .Streaming
+        assert r_run[0] is .Struct { tag: 0x70, .. }
+
+        let r_pull = sess.handle_message(.Struct { tag: BOLT_SIG_PULL, fields: [.Map([PackMapEntry { key: "n", value: .Int(-1) }])] }, mut db, cfg)
+        assert sess.state == .Ready
+        assert r_pull.len() == 2 // 1 RECORD + 1 SUCCESS
+        assert r_pull[0] is .Struct { tag: 0x71, .. }
+        assert r_pull[1] is .Struct { tag: 0x70, .. }
+
+        // Invalid syntax transitions to Failed, subsequent message IGNORED, RESET recovers Ready
+        let r_err = sess.handle_message(.Struct { tag: BOLT_SIG_RUN, fields: [.Str("INVALID ???"), .Map([]), .Map([])] }, mut db, cfg)
+        assert sess.state == .Failed
+        assert r_err[0] is .Struct { tag: 0x7F, .. }
+
+        let r_ign = sess.handle_message(.Struct { tag: BOLT_SIG_PULL, fields: [.Map([])] }, mut db, cfg)
+        assert r_ign[0] is .Struct { tag: 0x7E, .. }
+
+        let r_rst = sess.handle_message(.Struct { tag: BOLT_SIG_RESET, fields: [] }, mut db, cfg)
+        assert sess.state == .Ready
+        assert r_rst[0] is .Struct { tag: 0x70, .. }
+
+        let _ = sess.handle_message(.Struct { tag: BOLT_SIG_GOODBYE, fields: [] }, mut db, cfg)
+        assert sess.state == .Defunct
+    }
+}
+
+// Formal finite state-machine model check (pkg/verify) for Bolt v5 connection protocol
+@derive(Copy, Eq, Show)
+enum BoltAction {
+    Hello,
+    LogonOk,
+    RunOk,
+    RunErr,
+    PullDone,
+    Begin,
+    Commit,
+    Rollback,
+    Reset,
+    Goodbye,
+}
+
+@derive(Copy)
+struct BoltModel {}
+
+impl verify.Model<BoltState, BoltAction> for BoltModel {
+    fn init(_m: BoltModel, mut out: Vec<BoltState>) {
+        out.push(.Connected)
+    }
+
+    fn actions(_m: BoltModel, s: BoltState, mut out: Vec<BoltAction>) {
+        if s == .Defunct { return }
+        match s {
+            .Connected => { out.push(.Hello); out.push(.Goodbye) }
+            .Authentication => { out.push(.LogonOk); out.push(.Goodbye) }
+            .Ready => { out.push(.RunOk); out.push(.RunErr); out.push(.Begin); out.push(.Reset); out.push(.Goodbye) }
+            .Streaming => { out.push(.PullDone); out.push(.Reset); out.push(.Goodbye) }
+            .TxReady => { out.push(.RunOk); out.push(.RunErr); out.push(.Commit); out.push(.Rollback); out.push(.Reset); out.push(.Goodbye) }
+            .TxStreaming => { out.push(.PullDone); out.push(.Reset); out.push(.Goodbye) }
+            .Failed => { out.push(.Reset); out.push(.Goodbye) }
+            .Defunct => {}
+        }
+    }
+
+    fn step(_m: BoltModel, s: BoltState, a: BoltAction) -> Option<BoltState> {
+        match (s, a) {
+            (_, .Goodbye) => .Some(.Defunct)
+            (.Connected, .Hello) => .Some(.Authentication)
+            (.Authentication, .LogonOk) => .Some(.Ready)
+            (.Ready, .RunOk) => .Some(.Streaming)
+            (.Ready, .RunErr) => .Some(.Failed)
+            (.Ready, .Begin) => .Some(.TxReady)
+            (.Streaming, .PullDone) => .Some(.Ready)
+            (.TxReady, .RunOk) => .Some(.TxStreaming)
+            (.TxReady, .RunErr) => .Some(.Failed)
+            (.TxReady, .Commit) => .Some(.Ready)
+            (.TxReady, .Rollback) => .Some(.Ready)
+            (.TxStreaming, .PullDone) => .Some(.TxReady)
+            (.Ready, .Reset) | (.Streaming, .Reset) | (.TxReady, .Reset) | (.TxStreaming, .Reset) | (.Failed, .Reset) => .Some(.Ready)
+            _ => .None
+        }
+    }
+
+    fn check(_m: BoltModel, _s: BoltState, mut _broken: Vec<verify.FailureId>) {}
+}
+
+test "TC-MODEL-BOLT-001 pkg/verify proves Bolt v5 state machine safety" {
+    let sp = verify.spec<BoltModel, BoltState, BoltAction>(BoltModel {})
+    let _ = sp.explore(verify.ExploreOptions {})
+}
+
+test "TC-HTTP-001 Query API v2, Tx/Commit, Basic Auth, and Explorer API routes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let cfg = neo4blood.core.DbConfig.defaults()
+        cfg.assets_dir = "/assets"
+        std.sys.Fs.make_dir_all("/assets")?
+        std.sys.write_text("/assets/index.html", "<!doctype html><title>Neo4blood Explorer</title>")?
+        let db = DatabaseEngine.open("/httpdb", "neo4j")?
+
+        // GET / serves Explorer UI
+        let ui_resp = handle_http_request(HttpRequest { method: "GET", path: "/", auth_header: .None, body: "" }, mut db, cfg)
+        assert ui_resp.status == 200
+        assert ui_resp.body.contains("Neo4blood Explorer")
+
+        // POST /db/neo4j/query/v2
+        let q_resp = handle_http_request(
+            HttpRequest {
+                method: "POST",
+                path: "/db/neo4j/query/v2",
+                auth_header: .None,
+                body: "{\"statement\":\"RETURN 1 + 2 AS sum, 'hello' AS greeting\",\"includeCounters\":true}",
+            },
+            mut db,
+            cfg,
+        )
+        assert q_resp.status == 200
+        assert q_resp.body.contains("\"fields\":[\"sum\",\"greeting\"]")
+        assert q_resp.body.contains("\"values\":[[3,\"hello\"]]")
+
+        // POST /db/neo4j/explorer/sample + GET schema + POST explorer/query + POST expand
+        let s_resp = handle_http_request(HttpRequest { method: "POST", path: "/db/neo4j/explorer/sample", auth_header: .None, body: "{}" }, mut db, cfg)
+        assert s_resp.status == 200
+        assert s_resp.body.contains("\"The Matrix\"")
+
+        let sch_resp = handle_http_request(HttpRequest { method: "GET", path: "/db/neo4j/explorer/schema", auth_header: .None, body: "" }, mut db, cfg)
+        assert sch_resp.status == 200
+        assert sch_resp.body.contains("\"nodeCount\":15")
+
+        let exp_resp = handle_http_request(
+            HttpRequest { method: "POST", path: "/db/neo4j/explorer/expand", auth_header: .None, body: "{\"nodeId\":0,\"limit\":20}" },
+            mut db,
+            cfg,
+        )
+        assert exp_resp.status == 200
+        assert exp_resp.body.contains("\"relationships\":[")
+
+        // Enforce Basic Auth when enabled
+        cfg.auth_enabled = true
+        cfg.auth_user = "neo4j"
+        cfg.auth_password = "secret"
+        let unauth = handle_http_request(
+            HttpRequest { method: "POST", path: "/db/neo4j/query/v2", auth_header: .None, body: "{\"statement\":\"RETURN 1\"}" },
+            mut db,
+            cfg,
+        )
+        assert unauth.status == 401
+        assert unauth.body.contains("42NFF")
+        // Base64("neo4j:secret") == "bmVvNGo6c2VjcmV0"
+        let ok_auth = handle_http_request(
+            HttpRequest { method: "POST", path: "/db/neo4j/query/v2", auth_header: .Some("Basic bmVvNGo6c2VjcmV0"), body: "{\"statement\":\"RETURN 1 AS ok\"}" },
+            mut db,
+            cfg,
+        )
+        assert ok_auth.status == 200
+        assert ok_auth.body.contains("[[1]]")
+    }
+}

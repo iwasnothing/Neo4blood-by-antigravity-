@@ -1,0 +1,606 @@
+namespace neo4blood.core
+
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Outgoing,
+    Incoming,
+    Both,
+}
+
+@derive(Eq, Show)
+pub struct QueryCounters {
+    pub nodes_created: u64 = 0,
+    pub nodes_deleted: u64 = 0,
+    pub relationships_created: u64 = 0,
+    pub relationships_deleted: u64 = 0,
+    pub properties_set: u64 = 0,
+    pub labels_added: u64 = 0,
+    pub labels_removed: u64 = 0,
+    pub indexes_added: u64 = 0,
+    pub indexes_removed: u64 = 0,
+    pub constraints_added: u64 = 0,
+    pub constraints_removed: u64 = 0,
+}
+
+pub fn QueryCounters.to_json(c: QueryCounters) -> str {
+    "{\"nodesCreated\":${c.nodes_created},\"nodesDeleted\":${c.nodes_deleted},\"relationshipsCreated\":${c.relationships_created},\"relationshipsDeleted\":${c.relationships_deleted},\"propertiesSet\":${c.properties_set},\"labelsAdded\":${c.labels_added},\"labelsRemoved\":${c.labels_removed},\"indexesAdded\":${c.indexes_added},\"indexesRemoved\":${c.indexes_removed},\"constraintsAdded\":${c.constraints_added},\"constraintsRemoved\":${c.constraints_removed}}"
+}
+
+@derive(Eq, Show)
+pub enum WalOp {
+    CreateNode { id: i64, labels: Vec<str>, props: Vec<PropEntry> },
+    DeleteNode { id: i64 },
+    SetNodeProp { id: i64, key: str, value: CypherValue },
+    AddNodeLabel { id: i64, label: str },
+    RemoveNodeLabel { id: i64, label: str },
+    CreateRel { id: i64, rel_type: str, start_id: i64, end_id: i64, props: Vec<PropEntry> },
+    DeleteRel { id: i64 },
+    SetRelProp { id: i64, key: str, value: CypherValue },
+    CreateIndex { def: IndexDef },
+    DropIndex { name: str },
+    CreateConstraint { def: ConstraintDef },
+    DropConstraint { name: str },
+}
+
+@derive(Eq, Show)
+pub struct StoredNode {
+    pub id: i64,
+    pub alive: bool,
+    pub labels: Vec<str>,
+    pub props: Vec<PropEntry>,
+    pub out_rels: Vec<i64>,
+    pub in_rels: Vec<i64>,
+}
+
+@derive(Eq, Show)
+pub struct StoredRel {
+    pub id: i64,
+    pub alive: bool,
+    pub rel_type: str,
+    pub start_id: i64,
+    pub end_id: i64,
+    pub props: Vec<PropEntry>,
+}
+
+@derive(Eq, Show)
+pub struct GraphStore {
+    pub db_uuid: str,
+    pub nodes: Vec<StoredNode>,
+    pub rels: Vec<StoredRel>,
+    pub schema: SchemaCatalog,
+    pub next_node_id: i64,
+    pub next_rel_id: i64,
+    pub last_tx_id: u64,
+}
+
+pub fn GraphStore.new() -> GraphStore {
+    GraphStore {
+        db_uuid: "00000000-0000-0000-0000-000000000000",
+        nodes: [],
+        rels: [],
+        schema: SchemaCatalog.new(),
+        next_node_id: 0,
+        next_rel_id: 0,
+        last_tx_id: 0,
+    }
+}
+
+pub fn GraphStore.live_node_count(s: GraphStore) -> u64 {
+    let n: u64 = 0
+    for node in s.nodes {
+        if node.alive {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn GraphStore.live_rel_count(s: GraphStore) -> u64 {
+    let n: u64 = 0
+    for rel in s.rels {
+        if rel.alive {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn GraphStore.has_label(s: GraphStore, node_id: i64, label: str) -> bool {
+    if node_id < 0 {
+        return false
+    }
+    let idx = node_id.to_u64()
+    if idx >= s.nodes.len() || !s.nodes[idx].alive {
+        return false
+    }
+    s.nodes[idx].labels.contains(label)
+}
+
+pub fn GraphStore.node_to_value(s: GraphStore, node_id: i64) -> Option<NodeValue> {
+    if node_id < 0 {
+        return .None
+    }
+    let idx = node_id.to_u64()
+    if idx >= s.nodes.len() || !s.nodes[idx].alive {
+        return .None
+    }
+    let n = s.nodes[idx]
+    .Some(NodeValue {
+        id: n.id,
+        element_id: format_element_id(s.db_uuid, n.id),
+        labels: n.labels.clone(),
+        props: n.props.clone(),
+    })
+}
+
+pub fn GraphStore.rel_to_value(s: GraphStore, rel_id: i64) -> Option<RelValue> {
+    if rel_id < 0 {
+        return .None
+    }
+    let idx = rel_id.to_u64()
+    if idx >= s.rels.len() || !s.rels[idx].alive {
+        return .None
+    }
+    let r = s.rels[idx]
+    .Some(RelValue {
+        id: r.id,
+        element_id: format_element_id(s.db_uuid, r.id),
+        rel_type: r.rel_type.clone(),
+        start_id: r.start_id,
+        end_id: r.end_id,
+        start_element_id: format_element_id(s.db_uuid, r.start_id),
+        end_element_id: format_element_id(s.db_uuid, r.end_id),
+        props: r.props.clone(),
+    })
+}
+
+priv fn check_node_constraints(s: GraphStore, candidate_id: i64, labels: Vec<str>, props: Vec<PropEntry>) fails { NeoError } {
+    for con in s.schema.constraints {
+        if !labels.contains(con.entity_token) {
+            continue
+        }
+        match con.kind {
+            .NodePropertyExistence => {
+                if map_lookup(props, con.property_key) is .None {
+                    fail NeoError.constraint("Node($candidate_id) with label `${con.entity_token}` must have property `${con.property_key}`")
+                }
+            }
+            .NodePropertyUniqueness => {
+                if map_lookup(props, con.property_key) is .Some(val) {
+                    for other in s.nodes {
+                        if !other.alive || other.id == candidate_id {
+                            continue
+                        }
+                        if !other.labels.contains(con.entity_token) {
+                            continue
+                        }
+                        if map_lookup(other.props, con.property_key) is .Some(ov) {
+                            if cypher_eq(val, ov) == .True {
+                                fail NeoError.constraint("Node(${other.id}) already exists with label `${con.entity_token}` and property `${con.property_key}` = ${value_to_json(val)}")
+                            }
+                        }
+                    }
+                }
+            }
+            .RelPropertyExistence => {}
+        }
+    }
+}
+
+priv fn check_rel_constraints(s: GraphStore, rel_type: str, props: Vec<PropEntry>) fails { NeoError } {
+    for con in s.schema.constraints {
+        if con.kind == .RelPropertyExistence && con.entity_token == rel_type {
+            if map_lookup(props, con.property_key) is .None {
+                fail NeoError.constraint("Relationship of type `$rel_type` must have property `${con.property_key}`")
+            }
+        }
+    }
+}
+
+priv fn dedup_strings(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        if !out.contains(x) {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+priv fn strip_null_props(props: Vec<PropEntry>) -> Vec<PropEntry> {
+    let out: Vec<PropEntry> = []
+    for p in props {
+        if !(p.value is .Null) {
+            map_set(mut out, p.key, p.value.clone())
+        }
+    }
+    out
+}
+
+pub fn GraphStore.create_node(mut s: GraphStore, labels: Vec<str>, props: Vec<PropEntry>, mut ops: Vec<WalOp>) -> i64 fails { NeoError } {
+    let id = s.next_node_id
+    let clean_labels = dedup_strings(labels)
+    let clean_props = strip_null_props(props)
+    check_node_constraints(s, id, clean_labels, clean_props)?
+    for lbl in clean_labels {
+        let _ = s.schema.labels.get_or_create(lbl)
+    }
+    for p in clean_props {
+        let _ = s.schema.prop_keys.get_or_create(p.key)
+    }
+    while s.nodes.len() < id.to_u64() {
+        let pad_id = s.nodes.len().to_i64()
+        s.nodes.push(StoredNode { id: pad_id, alive: false, labels: [], props: [], out_rels: [], in_rels: [] })
+    }
+    let node = StoredNode {
+        id: id,
+        alive: true,
+        labels: clean_labels.clone(),
+        props: clean_props.clone(),
+        out_rels: [],
+        in_rels: [],
+    }
+    if id.to_u64() == s.nodes.len() {
+        s.nodes.push(move node)
+    } else {
+        s.nodes[id.to_u64()] = move node
+    }
+    s.next_node_id = id + 1
+    ops.push(.CreateNode { id: id, labels: clean_labels, props: clean_props })
+    id
+}
+
+pub fn GraphStore.create_rel(mut s: GraphStore, start_id: i64, end_id: i64, rel_type: str, props: Vec<PropEntry>, mut ops: Vec<WalOp>) -> i64 fails { NeoError } {
+    if start_id < 0 || start_id.to_u64() >= s.nodes.len() || !s.nodes[start_id.to_u64()].alive {
+        fail NeoError.not_found("Start node not found: $start_id")
+    }
+    if end_id < 0 || end_id.to_u64() >= s.nodes.len() || !s.nodes[end_id.to_u64()].alive {
+        fail NeoError.not_found("End node not found: $end_id")
+    }
+    let clean_props = strip_null_props(props)
+    check_rel_constraints(s, rel_type, clean_props)?
+    let _ = s.schema.rel_types.get_or_create(rel_type)
+    for p in clean_props {
+        let _ = s.schema.prop_keys.get_or_create(p.key)
+    }
+    let id = s.next_rel_id
+    while s.rels.len() < id.to_u64() {
+        let pad_id = s.rels.len().to_i64()
+        s.rels.push(StoredRel { id: pad_id, alive: false, rel_type: "", start_id: 0, end_id: 0, props: [] })
+    }
+    let rel = StoredRel {
+        id: id,
+        alive: true,
+        rel_type: rel_type.clone(),
+        start_id: start_id,
+        end_id: end_id,
+        props: clean_props.clone(),
+    }
+    if id.to_u64() == s.rels.len() {
+        s.rels.push(move rel)
+    } else {
+        s.rels[id.to_u64()] = move rel
+    }
+    s.nodes[start_id.to_u64()].out_rels.push(id)
+    s.nodes[end_id.to_u64()].in_rels.push(id)
+    s.next_rel_id = id + 1
+    ops.push(.CreateRel { id: id, rel_type: rel_type.clone(), start_id: start_id, end_id: end_id, props: clean_props })
+    id
+}
+
+priv fn remove_i64_once(mut xs: Vec<i64>, target: i64) {
+    let next: Vec<i64> = []
+    let removed = false
+    for x in xs {
+        if !removed && x == target {
+            removed = true
+        } else {
+            next.push(x)
+        }
+    }
+    xs.clear()
+    for x in move next {
+        xs.push(x)
+    }
+}
+
+pub fn GraphStore.delete_rel(mut s: GraphStore, rel_id: i64, mut ops: Vec<WalOp>) fails { NeoError } {
+    if rel_id < 0 || rel_id.to_u64() >= s.rels.len() || !s.rels[rel_id.to_u64()].alive {
+        return
+    }
+    let st = s.rels[rel_id.to_u64()].start_id
+    let en = s.rels[rel_id.to_u64()].end_id
+    s.rels[rel_id.to_u64()].alive = false
+    if st >= 0 && st.to_u64() < s.nodes.len() {
+        remove_i64_once(mut s.nodes[st.to_u64()].out_rels, rel_id)
+    }
+    if en >= 0 && en.to_u64() < s.nodes.len() {
+        remove_i64_once(mut s.nodes[en.to_u64()].in_rels, rel_id)
+    }
+    ops.push(.DeleteRel { id: rel_id })
+}
+
+pub fn GraphStore.delete_node(mut s: GraphStore, node_id: i64, detach: bool, mut ops: Vec<WalOp>) -> u64 fails { NeoError } {
+    if node_id < 0 || node_id.to_u64() >= s.nodes.len() || !s.nodes[node_id.to_u64()].alive {
+        return 0
+    }
+    let idx = node_id.to_u64()
+    let has_rels = !s.nodes[idx].out_rels.is_empty() || !s.nodes[idx].in_rels.is_empty()
+    if has_rels && !detach {
+        fail NeoError.constraint("Cannot delete node<$node_id>, because it still has relationships. To delete this node, you must first delete its relationships.")
+    }
+    let rels_to_del: Vec<i64> = []
+    for rid in s.nodes[idx].out_rels {
+        if !rels_to_del.contains(rid) {
+            rels_to_del.push(rid)
+        }
+    }
+    for rid in s.nodes[idx].in_rels {
+        if !rels_to_del.contains(rid) {
+            rels_to_del.push(rid)
+        }
+    }
+    let deleted_rels: u64 = 0
+    for rid in rels_to_del {
+        s.delete_rel(rid, mut ops)?
+        deleted_rels += 1
+    }
+    s.nodes[idx].alive = false
+    s.nodes[idx].out_rels.clear()
+    s.nodes[idx].in_rels.clear()
+    ops.push(.DeleteNode { id: node_id })
+    deleted_rels
+}
+
+pub fn GraphStore.set_node_prop(mut s: GraphStore, node_id: i64, key: str, move val: CypherValue, mut ops: Vec<WalOp>) fails { NeoError } {
+    if node_id < 0 || node_id.to_u64() >= s.nodes.len() || !s.nodes[node_id.to_u64()].alive {
+        fail NeoError.not_found("Node not found: $node_id")
+    }
+    let idx = node_id.to_u64()
+    let trial_props = s.nodes[idx].props.clone()
+    map_set(mut trial_props, key, val.clone())
+    check_node_constraints(s, node_id, s.nodes[idx].labels, trial_props)?
+    let _ = s.schema.prop_keys.get_or_create(key)
+    s.nodes[idx].props = move trial_props
+    ops.push(.SetNodeProp { id: node_id, key: key.clone(), value: move val })
+}
+
+pub fn GraphStore.add_node_label(mut s: GraphStore, node_id: i64, label: str, mut ops: Vec<WalOp>) -> bool fails { NeoError } {
+    if node_id < 0 || node_id.to_u64() >= s.nodes.len() || !s.nodes[node_id.to_u64()].alive {
+        fail NeoError.not_found("Node not found: $node_id")
+    }
+    let idx = node_id.to_u64()
+    if s.nodes[idx].labels.contains(label) {
+        return false
+    }
+    let trial_labels = s.nodes[idx].labels.clone()
+    trial_labels.push(label.clone())
+    check_node_constraints(s, node_id, trial_labels, s.nodes[idx].props)?
+    let _ = s.schema.labels.get_or_create(label)
+    s.nodes[idx].labels = move trial_labels
+    ops.push(.AddNodeLabel { id: node_id, label: label.clone() })
+    true
+}
+
+pub fn GraphStore.remove_node_label(mut s: GraphStore, node_id: i64, label: str, mut ops: Vec<WalOp>) -> bool fails { NeoError } {
+    if node_id < 0 || node_id.to_u64() >= s.nodes.len() || !s.nodes[node_id.to_u64()].alive {
+        fail NeoError.not_found("Node not found: $node_id")
+    }
+    let idx = node_id.to_u64()
+    if !s.nodes[idx].labels.contains(label) {
+        return false
+    }
+    let next: Vec<str> = []
+    for l in s.nodes[idx].labels {
+        if l != label {
+            next.push(l.clone())
+        }
+    }
+    s.nodes[idx].labels = move next
+    ops.push(.RemoveNodeLabel { id: node_id, label: label.clone() })
+    true
+}
+
+pub fn GraphStore.set_rel_prop(mut s: GraphStore, rel_id: i64, key: str, move val: CypherValue, mut ops: Vec<WalOp>) fails { NeoError } {
+    if rel_id < 0 || rel_id.to_u64() >= s.rels.len() || !s.rels[rel_id.to_u64()].alive {
+        fail NeoError.not_found("Relationship not found: $rel_id")
+    }
+    let idx = rel_id.to_u64()
+    let trial_props = s.rels[idx].props.clone()
+    map_set(mut trial_props, key, val.clone())
+    check_rel_constraints(s, s.rels[idx].rel_type, trial_props)?
+    let _ = s.schema.prop_keys.get_or_create(key)
+    s.rels[idx].props = move trial_props
+    ops.push(.SetRelProp { id: rel_id, key: key.clone(), value: move val })
+}
+
+pub fn GraphStore.apply_wal_op(mut s: GraphStore, op: WalOp) fails { NeoError } {
+    let dummy: Vec<WalOp> = []
+    match op {
+        .CreateNode { id, labels, props } => {
+            while s.nodes.len() <= id.to_u64() {
+                let pad_id = s.nodes.len().to_i64()
+                s.nodes.push(StoredNode { id: pad_id, alive: false, labels: [], props: [], out_rels: [], in_rels: [] })
+            }
+            for lbl in labels {
+                let _ = s.schema.labels.get_or_create(lbl)
+            }
+            for p in props {
+                let _ = s.schema.prop_keys.get_or_create(p.key)
+            }
+            s.nodes[id.to_u64()] = StoredNode {
+                id: id,
+                alive: true,
+                labels: labels.clone(),
+                props: props.clone(),
+                out_rels: [],
+                in_rels: [],
+            }
+            if id + 1 > s.next_node_id {
+                s.next_node_id = id + 1
+            }
+        }
+        .DeleteNode { id } => {
+            let _ = s.delete_node(id, true, mut dummy)?
+        }
+        .SetNodeProp { id, key, value } => {
+            if id >= 0 && id.to_u64() < s.nodes.len() && s.nodes[id.to_u64()].alive {
+                let _ = s.schema.prop_keys.get_or_create(key)
+                map_set(mut s.nodes[id.to_u64()].props, key, value.clone())
+            }
+        }
+        .AddNodeLabel { id, label } => {
+            if id >= 0 && id.to_u64() < s.nodes.len() && s.nodes[id.to_u64()].alive {
+                let _ = s.schema.labels.get_or_create(label)
+                if !s.nodes[id.to_u64()].labels.contains(label) {
+                    s.nodes[id.to_u64()].labels.push(label.clone())
+                }
+            }
+        }
+        .RemoveNodeLabel { id, label } => {
+            let _ = s.remove_node_label(id, label, mut dummy)?
+        }
+        .CreateRel { id, rel_type, start_id, end_id, props } => {
+            while s.rels.len() <= id.to_u64() {
+                let pad_id = s.rels.len().to_i64()
+                s.rels.push(StoredRel { id: pad_id, alive: false, rel_type: "", start_id: 0, end_id: 0, props: [] })
+            }
+            let _ = s.schema.rel_types.get_or_create(rel_type)
+            for p in props {
+                let _ = s.schema.prop_keys.get_or_create(p.key)
+            }
+            s.rels[id.to_u64()] = StoredRel {
+                id: id,
+                alive: true,
+                rel_type: rel_type.clone(),
+                start_id: start_id,
+                end_id: end_id,
+                props: props.clone(),
+            }
+            if start_id >= 0 && start_id.to_u64() < s.nodes.len() {
+                if !s.nodes[start_id.to_u64()].out_rels.contains(id) {
+                    s.nodes[start_id.to_u64()].out_rels.push(id)
+                }
+            }
+            if end_id >= 0 && end_id.to_u64() < s.nodes.len() {
+                if !s.nodes[end_id.to_u64()].in_rels.contains(id) {
+                    s.nodes[end_id.to_u64()].in_rels.push(id)
+                }
+            }
+            if id + 1 > s.next_rel_id {
+                s.next_rel_id = id + 1
+            }
+        }
+        .DeleteRel { id } => {
+            s.delete_rel(id, mut dummy)?
+        }
+        .SetRelProp { id, key, value } => {
+            if id >= 0 && id.to_u64() < s.rels.len() && s.rels[id.to_u64()].alive {
+                let _ = s.schema.prop_keys.get_or_create(key)
+                map_set(mut s.rels[id.to_u64()].props, key, value.clone())
+            }
+        }
+        .CreateIndex { def } => {
+            s.schema.add_index(def.clone(), true)?
+        }
+        .DropIndex { name } => {
+            s.schema.drop_index(name, true)?
+        }
+        .CreateConstraint { def } => {
+            s.schema.add_constraint(def.clone(), true)?
+        }
+        .DropConstraint { name } => {
+            s.schema.drop_constraint(name, true)?
+        }
+    }
+}
+
+pub fn GraphStore.incident_steps(s: GraphStore, node_id: i64, dir: Direction, rel_types: Vec<str>) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    if node_id < 0 || node_id.to_u64() >= s.nodes.len() || !s.nodes[node_id.to_u64()].alive {
+        return out
+    }
+    let n = s.nodes[node_id.to_u64()]
+    if dir == .Outgoing || dir == .Both {
+        for rid in n.out_rels {
+            let r = s.rels[rid.to_u64()]
+            if !r.alive { continue }
+            if rel_types.is_empty() || rel_types.contains(r.rel_type) {
+                out.push((rid, r.end_id))
+            }
+        }
+    }
+    if dir == .Incoming || dir == .Both {
+        for rid in n.in_rels {
+            let r = s.rels[rid.to_u64()]
+            if !r.alive { continue }
+            if dir == .Both && r.start_id == r.end_id {
+                continue
+            }
+            if rel_types.is_empty() || rel_types.contains(r.rel_type) {
+                out.push((rid, r.start_id))
+            }
+        }
+    }
+    out
+}
+
+pub fn GraphStore.shortest_path_bfs(
+    s: GraphStore,
+    start_id: i64,
+    end_id: i64,
+    dir: Direction,
+    rel_types: Vec<str>,
+    max_hops: u64,
+) -> Option<PathValue> {
+    if start_id == end_id {
+        let .Some(nv) = s.node_to_value(start_id) else { return .None }
+        return .Some(PathValue { nodes: [nv], rels: [] })
+    }
+    let queue_nodes: Vec<Vec<i64>> = [[start_id]]
+    let queue_rels: Vec<Vec<i64>> = [[]]
+    let visited: Vec<i64> = [start_id]
+    let head: u64 = 0
+    while head < queue_nodes.len() {
+        let cur_nodes = queue_nodes[head].clone()
+        let cur_rels = queue_rels[head].clone()
+        head += 1
+        if cur_rels.len() >= max_hops {
+            continue
+        }
+        let last_node = cur_nodes[cur_nodes.len() - 1]
+        let steps = s.incident_steps(last_node, dir, rel_types)
+        for step in steps {
+            let rid = step.0
+            let next_nid = step.1
+            if cur_rels.contains(rid) {
+                continue
+            }
+            let next_nodes = cur_nodes.clone()
+            next_nodes.push(next_nid)
+            let next_rels = cur_rels.clone()
+            next_rels.push(rid)
+            if next_nid == end_id {
+                let pnodes: Vec<NodeValue> = []
+                let prels: Vec<RelValue> = []
+                for nid in next_nodes {
+                    if s.node_to_value(nid) is .Some(nv) {
+                        pnodes.push(nv)
+                    }
+                }
+                for r_id in next_rels {
+                    if s.rel_to_value(r_id) is .Some(rv) {
+                        prels.push(rv)
+                    }
+                }
+                return .Some(PathValue { nodes: pnodes, rels: prels })
+            }
+            if !visited.contains(next_nid) {
+                visited.push(next_nid)
+                queue_nodes.push(move next_nodes)
+                queue_rels.push(move next_rels)
+            }
+        }
+    }
+    .None
+}

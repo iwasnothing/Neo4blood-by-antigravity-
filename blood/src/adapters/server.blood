@@ -1,0 +1,158 @@
+namespace neo4blood.adapters
+
+priv fn read_http_full(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let expected_total: Option<u64> = .None
+    for _ in 0..64 {
+        let got_res = try std.sys.Net.recv_upto(fd, mut buf, 65536)
+        let .Ok(got) = got_res else { break }
+        if got == 0 { break }
+        let s = buf.to_str() ?? ""
+        if expected_total is .None {
+            let sep_res = try s.find("\r\n\r\n")
+            if sep_res is .Ok(sep) {
+                let hdr = s[0..sep]
+                let clen: u64 = 0
+                for line in hdr.lines() {
+                    let c_res = try line.find(":")
+                    if c_res is .Ok(ci) {
+                        if neo4blood.core.ascii_lower(line[0..ci].trim()) == "content-length" {
+                            let parsed: Option<u64> = try std.num.parse_u64(line[(ci + 1)..line.len()].trim())
+                            if parsed is .Some(v) { clen = v }
+                        }
+                    }
+                }
+                expected_total = .Some(sep + 4 + clen)
+            }
+        }
+        if expected_total is .Some(tot) {
+            if buf.len() >= tot { break }
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+priv fn serve_http_conn(move fd: std.os.Fd, mut db: DatabaseEngine, cfg: neo4blood.core.DbConfig) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = read_http_full(fd)
+    if raw.is_empty() { return }
+    let .Some(req) = parse_http_request(raw) else { return }
+    let resp = handle_http_request(req, mut db, cfg)
+    let bytes = format_http_response(resp)
+    let _ = try std.sys.Net.send(fd, bytes.view_of())
+}
+
+priv fn serve_bolt_conn(move fd: std.os.Fd, conn_num: u64, mut db: DatabaseEngine, cfg: neo4blood.core.DbConfig) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    // Read 20-byte Bolt handshake
+    let hs_buf = std.bytes.Bytes.with_capacity(64)
+    while hs_buf.len() < 20 {
+        let n_res = try std.sys.Net.recv_upto(fd, mut hs_buf, 64)
+        let .Ok(n) = n_res else { return }
+        if n == 0 { return }
+    }
+    let hs_vec = std.bytes.Bytes.into_vec(move hs_buf)
+    let neg_res = try bolt_negotiate_handshake(hs_vec.slice(0, 20))
+    let .Ok(neg) = neg_res else { return }
+    let _ = try std.sys.Net.send(fd, neg.0.view_of())
+    if neg.1 == 0 { return }
+
+    let sess = BoltSession.new(neg.1, neg.2, "bolt-$conn_num")
+    let acc: Vec<u8> = if hs_vec.len() > 20 { hs_vec.slice(20, hs_vec.len()) } else { [] }
+
+    while sess.state != .Defunct {
+        // Process all buffered complete frames
+        let progress = true
+        while progress && sess.state != .Defunct {
+            progress = false
+            let unframed = try bolt_try_unframe(acc)
+            match unframed {
+                .Err(e) => {
+                    let fail_msg = PackValue.Struct {
+                        tag: BOLT_SIG_FAILURE,
+                        fields: [.Map([PackMapEntry { key: "code", value: .Str(e.code) }, PackMapEntry { key: "message", value: .Str(e.message) }])],
+                    }
+                    let out = bolt_frame_message(fail_msg)
+                    let _ = try std.sys.Net.send(fd, out.view_of())
+                    return
+                }
+                .Ok(res) => {
+                    if res.1 > 0 {
+                        acc = acc.slice(res.1, acc.len())
+                        progress = true
+                        if res.0 is .Some(req_msg) {
+                            let responses = sess.handle_message(req_msg, mut db, cfg)
+                            for rmsg in responses {
+                                let framed = bolt_frame_message(rmsg)
+                                let send_res = try std.sys.Net.send(fd, framed.view_of())
+                                if send_res is .Err(_) { return }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if sess.state == .Defunct { break }
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let n_res = try std.sys.Net.recv_upto(fd, mut chunk, 65536)
+        let .Ok(n) = n_res else { break }
+        if n == 0 { break }
+        let got = std.bytes.Bytes.into_vec(move chunk)
+        for b in got { acc.push(b) }
+    }
+}
+
+pub fn run_dual_server(mut db: DatabaseEngine, cfg: neo4blood.core.DbConfig) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { neo4blood.core.NeoError } {
+    let hp: u16 = cfg.http_port
+    let bp: u16 = cfg.bolt_port
+    let http_addr = std.sys.SocketAddr.parse_ip(cfg.bind_host, hp) catch {
+        _ => fail neo4blood.core.NeoError.invalid_arg("Invalid HTTP bind address: ${cfg.bind_host}:$hp")
+    }
+    let bolt_addr = std.sys.SocketAddr.parse_ip(cfg.bind_host, bp) catch {
+        _ => fail neo4blood.core.NeoError.invalid_arg("Invalid Bolt bind address: ${cfg.bind_host}:$bp")
+    }
+    let http_listener = std.sys.Net.listen(http_addr, std.sys.ListenOptions {}) catch {
+        e => fail neo4blood.core.NeoError.storage("Failed to listen on HTTP ${cfg.bind_host}:$hp: $e")
+    }
+    defer std.sys.Net.close_quiet(move http_listener)
+    let bolt_listener = std.sys.Net.listen(bolt_addr, std.sys.ListenOptions {}) catch {
+        e => fail neo4blood.core.NeoError.storage("Failed to listen on Bolt ${cfg.bind_host}:$bp: $e")
+    }
+    defer std.sys.Net.close_quiet(move bolt_listener)
+
+    std.sys.Net.set_nonblocking(http_listener, true) catch {
+        e => fail neo4blood.core.NeoError.storage("Failed to set HTTP non-blocking: $e")
+    }
+    std.sys.Net.set_nonblocking(bolt_listener, true) catch {
+        e => fail neo4blood.core.NeoError.storage("Failed to set Bolt non-blocking: $e")
+    }
+
+    let _ = try std.sys.Stdio.write_out("Neo4blood 2026.11.0 ready\n  Graph Explorer UI : http://${cfg.bind_host}:$hp/\n  HTTP Query API v2 : http://${cfg.bind_host}:$hp/db/${cfg.default_db}/query/v2\n  Bolt v5 Protocol  : bolt://${cfg.bind_host}:$bp\n  Data Directory    : ${cfg.data_dir}\n")
+
+    let conn_seq: u64 = 0
+    while true {
+        let did_work = false
+        let h_res = try std.sys.Net.accept(http_listener)
+        match move h_res {
+            .Ok(client_fd) => {
+                let _ = try std.sys.Net.set_nonblocking(client_fd, false)
+                serve_http_conn(move client_fd, mut db, cfg)
+                did_work = true
+            }
+            .Err(_) => {}
+        }
+        let b_res = try std.sys.Net.accept(bolt_listener)
+        match move b_res {
+            .Ok(client_fd) => {
+                let _ = try std.sys.Net.set_nonblocking(client_fd, false)
+                conn_seq += 1
+                serve_bolt_conn(move client_fd, conn_seq, mut db, cfg)
+                did_work = true
+            }
+            .Err(_) => {}
+        }
+        if !did_work {
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+    }
+}

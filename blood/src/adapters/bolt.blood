@@ -1,0 +1,355 @@
+namespace neo4blood.adapters
+
+// Bolt v5 request & response signature constants (from community/bolt-messages)
+pub const BOLT_SIG_HELLO: u8 = 0x01
+pub const BOLT_SIG_GOODBYE: u8 = 0x02
+pub const BOLT_SIG_RESET: u8 = 0x0F
+pub const BOLT_SIG_RUN: u8 = 0x10
+pub const BOLT_SIG_BEGIN: u8 = 0x11
+pub const BOLT_SIG_COMMIT: u8 = 0x12
+pub const BOLT_SIG_ROLLBACK: u8 = 0x13
+pub const BOLT_SIG_DISCARD: u8 = 0x2F
+pub const BOLT_SIG_PULL: u8 = 0x3F
+pub const BOLT_SIG_TELEMETRY: u8 = 0x54
+pub const BOLT_SIG_ROUTE: u8 = 0x66
+pub const BOLT_SIG_LOGON: u8 = 0x6A
+pub const BOLT_SIG_LOGOFF: u8 = 0x6B
+
+pub const BOLT_SIG_SUCCESS: u8 = 0x70
+pub const BOLT_SIG_RECORD: u8 = 0x71
+pub const BOLT_SIG_IGNORED: u8 = 0x7E
+pub const BOLT_SIG_FAILURE: u8 = 0x7F
+
+@derive(Copy, Eq, Hash, Show)
+pub enum BoltState {
+    Connected,
+    Authentication,
+    Ready,
+    Streaming,
+    TxReady,
+    TxStreaming,
+    Failed,
+    Defunct,
+}
+
+@derive(Eq, Show)
+pub struct BoltSession {
+    pub state: BoltState,
+    pub major: u8,
+    pub minor: u8,
+    pub connection_id: str,
+    pub pending_rows: Vec<Vec<neo4blood.core.CypherValue>>,
+    pub pending_idx: u64,
+    pub pending_counters: neo4blood.core.QueryCounters,
+}
+
+pub fn BoltSession.new(major: u8, minor: u8, conn_id: str) -> BoltSession {
+    BoltSession {
+        state: .Connected,
+        major: major,
+        minor: minor,
+        connection_id: conn_id.clone(),
+        pending_rows: [],
+        pending_idx: 0,
+        pending_counters: neo4blood.core.QueryCounters {},
+    }
+}
+
+priv fn bolt_success(entries: Vec<PackMapEntry>) -> PackValue {
+    .Struct { tag: BOLT_SIG_SUCCESS, fields: [.Map(entries.clone())] }
+}
+
+priv fn bolt_failure(e: neo4blood.core.NeoError) -> PackValue {
+    .Struct {
+        tag: BOLT_SIG_FAILURE,
+        fields: [
+            .Map([
+                PackMapEntry { key: "code", value: .Str(e.code.clone()) },
+                PackMapEntry { key: "gql_status", value: .Str(e.gql_status.clone()) },
+                PackMapEntry { key: "message", value: .Str(e.message.clone()) },
+            ]),
+        ],
+    }
+}
+
+priv fn bolt_ignored() -> PackValue {
+    .Struct { tag: BOLT_SIG_IGNORED, fields: [] }
+}
+
+priv fn bolt_record(row: Vec<neo4blood.core.CypherValue>) -> PackValue {
+    let ps: Vec<PackValue> = []
+    for c in row { ps.push(cypher_to_pack(c)) }
+    .Struct { tag: BOLT_SIG_RECORD, fields: [.List(ps)] }
+}
+
+pub fn BoltSession.handle_message(
+    mut sess: BoltSession,
+    msg: PackValue,
+    mut db: DatabaseEngine,
+    cfg: neo4blood.core.DbConfig,
+) -> Vec<PackValue> needs { std.sys.Fs, std.sys.Clock } {
+    let .Struct { tag, fields } = msg else {
+        sess.state = .Failed
+        return [bolt_failure(neo4blood.core.NeoError.bolt("Expected Bolt request struct"))]
+    }
+
+    if tag == BOLT_SIG_GOODBYE {
+        db.rollback_tx()
+        sess.state = .Defunct
+        return []
+    }
+
+    if tag == BOLT_SIG_RESET {
+        db.rollback_tx()
+        sess.pending_rows.clear()
+        sess.pending_idx = 0
+        sess.state = .Ready
+        return [bolt_success([])]
+    }
+
+    if sess.state == .Failed {
+        return [bolt_ignored()]
+    }
+
+    if tag == BOLT_SIG_HELLO {
+        if sess.state != .Connected {
+            sess.state = .Failed
+            return [bolt_failure(neo4blood.core.NeoError.bolt("HELLO only valid in Connected state"))]
+        }
+        // Bolt 5.1+ transitions to Authentication (expecting LOGON); Bolt 5.0 authenticates inline
+        if sess.minor >= 1 {
+            sess.state = .Authentication
+        } else {
+            sess.state = .Ready
+        }
+        return [
+            bolt_success([
+                PackMapEntry { key: "server", value: .Str("Neo4blood/2026.11.0") },
+                PackMapEntry { key: "connection_id", value: .Str(sess.connection_id.clone()) },
+            ]),
+        ]
+    }
+
+    if tag == BOLT_SIG_LOGON {
+        if sess.state != .Authentication {
+            sess.state = .Failed
+            return [bolt_failure(neo4blood.core.NeoError.bolt("LOGON only valid in Authentication state"))]
+        }
+        let scheme = "none"
+        let principal = ""
+        let credentials = ""
+        if !fields.is_empty() {
+            if fields[0] is .Map(entries) {
+                if pack_map_get(entries, "scheme") is .Some(.Str(s)) { scheme = s }
+                if pack_map_get(entries, "principal") is .Some(.Str(s)) { principal = s }
+                if pack_map_get(entries, "credentials") is .Some(.Str(s)) { credentials = s }
+            }
+        }
+        let auth_res = try check_bolt_auth(cfg, scheme, principal, credentials)
+        match auth_res {
+            .Err(e) => {
+                sess.state = .Failed
+                return [bolt_failure(e)]
+            }
+            .Ok(_) => {
+                sess.state = .Ready
+                return [bolt_success([])]
+            }
+        }
+    }
+
+    if tag == BOLT_SIG_LOGOFF {
+        if sess.state != .Ready {
+            sess.state = .Failed
+            return [bolt_failure(neo4blood.core.NeoError.bolt("LOGOFF only valid in Ready state"))]
+        }
+        sess.state = .Authentication
+        return [bolt_success([])]
+    }
+
+    if tag == BOLT_SIG_TELEMETRY {
+        return [bolt_success([])]
+    }
+
+    if tag == BOLT_SIG_ROUTE {
+        let bp: u16 = cfg.bolt_port
+        let host_port = "${cfg.bind_host}:$bp"
+        return [
+            bolt_success([
+                PackMapEntry {
+                    key: "rt",
+                    value: .Map([
+                        PackMapEntry { key: "ttl", value: .Int(300) },
+                        PackMapEntry { key: "db", value: .Str(db.db_name.clone()) },
+                        PackMapEntry {
+                            key: "servers",
+                            value: .List([
+                                .Map([
+                                    PackMapEntry { key: "addresses", value: .List([.Str(host_port.clone())]) },
+                                    PackMapEntry { key: "role", value: .Str("WRITE") },
+                                ]),
+                                .Map([
+                                    PackMapEntry { key: "addresses", value: .List([.Str(host_port.clone())]) },
+                                    PackMapEntry { key: "role", value: .Str("READ") },
+                                ]),
+                                .Map([
+                                    PackMapEntry { key: "addresses", value: .List([.Str(host_port)]) },
+                                    PackMapEntry { key: "role", value: .Str("ROUTE") },
+                                ]),
+                            ]),
+                        },
+                    ]),
+                },
+            ]),
+        ]
+    }
+
+    if tag == BOLT_SIG_BEGIN {
+        if sess.state != .Ready {
+            sess.state = .Failed
+            return [bolt_failure(neo4blood.core.NeoError.bolt("BEGIN only valid in Ready state"))]
+        }
+        let bres = try db.begin_tx()
+        match bres {
+            .Err(e) => {
+                sess.state = .Failed
+                return [bolt_failure(e)]
+            }
+            .Ok(_) => {
+                sess.state = .TxReady
+                return [bolt_success([])]
+            }
+        }
+    }
+
+    if tag == BOLT_SIG_COMMIT {
+        if sess.state != .TxReady {
+            sess.state = .Failed
+            return [bolt_failure(neo4blood.core.NeoError.bolt("COMMIT only valid in TxReady state"))]
+        }
+        let cres = try db.commit_tx()
+        match cres {
+            .Err(e) => {
+                sess.state = .Failed
+                return [bolt_failure(e)]
+            }
+            .Ok(tx_id) => {
+                sess.state = .Ready
+                return [bolt_success([PackMapEntry { key: "bookmark", value: .Str("neo4blood:tx:$tx_id") }])]
+            }
+        }
+    }
+
+    if tag == BOLT_SIG_ROLLBACK {
+        if sess.state != .TxReady {
+            sess.state = .Failed
+            return [bolt_failure(neo4blood.core.NeoError.bolt("ROLLBACK only valid in TxReady state"))]
+        }
+        db.rollback_tx()
+        sess.state = .Ready
+        return [bolt_success([])]
+    }
+
+    if tag == BOLT_SIG_RUN {
+        if sess.state != .Ready && sess.state != .TxReady {
+            sess.state = .Failed
+            return [bolt_failure(neo4blood.core.NeoError.bolt("RUN only valid in Ready or TxReady state"))]
+        }
+        if fields.is_empty() {
+            sess.state = .Failed
+            return [bolt_failure(neo4blood.core.NeoError.bolt("RUN missing Cypher statement"))]
+        }
+        let .Str(stmt) = fields[0] else {
+            sess.state = .Failed
+            return [bolt_failure(neo4blood.core.NeoError.bolt("RUN statement must be string"))]
+        }
+        let params: Vec<neo4blood.core.PropEntry> = []
+        if fields.len() >= 2 {
+            if fields[1] is .Map(p_entries) {
+                for pe in p_entries {
+                    params.push(neo4blood.core.PropEntry { key: pe.key.clone(), value: pack_to_cypher(pe.value) })
+                }
+            }
+        }
+        let qres = if sess.state == .TxReady {
+            try db.exec_in_tx(stmt, params)
+        } else {
+            try db.execute_autocommit(stmt, params)
+        }
+        match qres {
+            .Err(e) => {
+                sess.state = .Failed
+                return [bolt_failure(e)]
+            }
+            .Ok(res) => {
+                let pfields: Vec<PackValue> = []
+                for f in res.fields { pfields.push(.Str(f.clone())) }
+                sess.pending_rows = res.rows
+                sess.pending_idx = 0
+                sess.pending_counters = res.counters
+                sess.state = if sess.state == .TxReady { .TxStreaming } else { .Streaming }
+                return [
+                    bolt_success([
+                        PackMapEntry { key: "fields", value: .List(pfields) },
+                        PackMapEntry { key: "t_first", value: .Int(0) },
+                    ]),
+                ]
+            }
+        }
+    }
+
+    if tag == BOLT_SIG_PULL {
+        if sess.state != .Streaming && sess.state != .TxStreaming {
+            sess.state = .Failed
+            return [bolt_failure(neo4blood.core.NeoError.bolt("PULL only valid in Streaming state"))]
+        }
+        let limit: i64 = -1
+        if !fields.is_empty() {
+            if fields[0] is .Map(entries) {
+                if pack_map_get(entries, "n") is .Some(.Int(n)) {
+                    limit = n
+                }
+            }
+        }
+        let out: Vec<PackValue> = []
+        let emitted: i64 = 0
+        while sess.pending_idx < sess.pending_rows.len() {
+            if limit >= 0 && emitted >= limit {
+                break
+            }
+            out.push(bolt_record(sess.pending_rows[sess.pending_idx].clone()))
+            sess.pending_idx += 1
+            emitted += 1
+        }
+        let has_more = sess.pending_idx < sess.pending_rows.len()
+        if !has_more {
+            sess.pending_rows.clear()
+            sess.pending_idx = 0
+            sess.state = if sess.state == .TxStreaming { .TxReady } else { .Ready }
+        }
+        let meta: Vec<PackMapEntry> = [
+            PackMapEntry { key: "type", value: .Str("rw") },
+            PackMapEntry { key: "has_more", value: .Bool(has_more) },
+            PackMapEntry { key: "t_last", value: .Int(0) },
+        ]
+        if !has_more {
+            meta.push(PackMapEntry { key: "bookmark", value: .Str("neo4blood:tx:${db.store.last_tx_id}") })
+        }
+        out.push(bolt_success(meta))
+        return out
+    }
+
+    if tag == BOLT_SIG_DISCARD {
+        if sess.state != .Streaming && sess.state != .TxStreaming {
+            sess.state = .Failed
+            return [bolt_failure(neo4blood.core.NeoError.bolt("DISCARD only valid in Streaming state"))]
+        }
+        sess.pending_rows.clear()
+        sess.pending_idx = 0
+        sess.state = if sess.state == .TxStreaming { .TxReady } else { .Ready }
+        return [bolt_success([PackMapEntry { key: "has_more", value: .Bool(false) }])]
+    }
+
+    sess.state = .Failed
+    [bolt_failure(neo4blood.core.NeoError.bolt("Unsupported Bolt message signature: $tag"))]
+}

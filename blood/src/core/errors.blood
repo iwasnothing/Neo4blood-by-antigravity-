@@ -1,0 +1,85 @@
+namespace neo4blood.core
+
+@derive(Eq, Show)
+pub struct NeoError {
+    pub code: str,
+    pub gql_status: str,
+    pub message: str,
+    pub http_status: u16,
+}
+
+pub fn NeoError.syntax(msg: str) -> NeoError {
+    NeoError {
+        code: "Neo.ClientError.Statement.SyntaxError",
+        gql_status: "42I06",
+        message: msg.clone(),
+        http_status: 400,
+    }
+}
+
+pub fn NeoError.constraint(msg: str) -> NeoError {
+    NeoError {
+        code: "Neo.ClientError.Schema.ConstraintValidationFailed",
+        gql_status: "22N77",
+        message: msg.clone(),
+        http_status: 400,
+    }
+}
+
+pub fn NeoError.unauthorized(msg: str) -> NeoError {
+    NeoError {
+        code: "Neo.ClientError.Security.Unauthorized",
+        gql_status: "42NFF",
+        message: msg.clone(),
+        http_status: 401,
+    }
+}
+
+pub fn NeoError.storage(msg: str) -> NeoError {
+    NeoError {
+        code: "Neo.DatabaseError.General.StorageError",
+        gql_status: "50N42",
+        message: msg.clone(),
+        http_status: 500,
+    }
+}
+
+pub fn NeoError.tx(msg: str) -> NeoError {
+    NeoError {
+        code: "Neo.DatabaseError.Transaction.TransactionCommitFailed",
+        gql_status: "40N01",
+        message: msg.clone(),
+        http_status: 500,
+    }
+}
+
+pub fn NeoError.bolt(msg: str) -> NeoError {
+    NeoError {
+        code: "Neo.ClientError.Request.Invalid",
+        gql_status: "08N06",
+        message: msg.clone(),
+        http_status: 400,
+    }
+}
+
+pub fn NeoError.invalid_arg(msg: str) -> NeoError {
+    NeoError {
+        code: "Neo.ClientError.Statement.ParameterMissing",
+        gql_status: "22000",
+        message: msg.clone(),
+        http_status: 400,
+    }
+}
+
+pub fn NeoError.not_found(msg: str) -> NeoError {
+    NeoError {
+        code: "Neo.ClientError.Statement.EntityNotFound",
+        gql_status: "02000",
+        message: msg.clone(),
+        http_status: 404,
+    }
+}
+
+pub fn NeoError.to_json(e: NeoError) -> str {
+    "{\"code\":${escape_json_str(e.code)},\"gqlStatus\":${escape_json_str(e.gql_status)},\"message\":${escape_json_str(e.message)}}"
+}

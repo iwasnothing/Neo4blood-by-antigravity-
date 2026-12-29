@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Neo4blood Explorer — Graph Database Studio</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><circle cx='16' cy='16' r='12' fill='%23e11d48'/></svg>" />
+  <link rel="stylesheet" href="/explorer/explorer.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header & Cypher Query Bar -->
+    <header class="topbar">
+      <div class="brand-row">
+        <div class="brand">
+          <span class="brand-dot"></span>
+          <span class="brand-name">Neo4blood</span>
+          <span class="brand-tag">Explorer</span>
+        </div>
+        <div class="status-pills">
+          <span class="pill pill-db" id="status-db">db: neo4j</span>
+          <span class="pill pill-live" id="status-counts">0 nodes · 0 rels</span>
+          <span class="pill pill-meta" id="status-timing">ready</span>
+        </div>
+        <div class="top-actions">
+          <button class="btn btn-accent" id="btn-load-sample" title="Load classic Neo4j Movies & Actors graph">
+            ✦ Load Movies Sample
+          </button>
+          <button class="btn btn-ghost" id="btn-refresh-schema" title="Refresh database schema">
+            ↻ Refresh
+          </button>
+        </div>
+      </div>
+
+      <div class="query-bar">
+        <div class="editor-wrap">
+          <span class="cypher-prompt">cypher&gt;</span>
+          <textarea
+            id="cypher-input"
+            rows="2"
+            spellcheck="false"
+            placeholder="MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m LIMIT 50"
+          >MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m LIMIT 100</textarea>
+        </div>
+        <div class="query-controls">
+          <button class="btn btn-primary" id="btn-run-query" title="Run Cypher (Ctrl+Enter)">
+            ▶ Run
+          </button>
+          <select id="query-presets" class="preset-select" aria-label="Preset Cypher queries">
+            <option value="">Presets…</option>
+            <option value="MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m LIMIT 100">Full Graph (LIMIT 100)</option>
+            <option value="MATCH (p:Person)-[r:ACTED_IN]->(m:Movie) RETURN p, r, m">Actors &amp; Movies</option>
+            <option value="MATCH (p:Person)-[r:DIRECTED]->(m:Movie) RETURN p, r, m">Directors &amp; Movies</option>
+            <option value="MATCH p = shortestPath((a:Person {name: 'Sandra Bullock'})-[*..6]-(b:Person {name: 'Hugo Weaving'})) RETURN p">Shortest Path: Sandra Bullock → Hugo Weaving</option>
+            <option value="MATCH (m:Movie)<-[:ACTED_IN]-(p:Person) RETURN m.title AS Movie, m.released AS Year, count(p) AS CastSize ORDER BY CastSize DESC">Movie Cast Counts (Table)</option>
+            <option value="CREATE (p:Person {name: 'Morpheus Fan', born: 1995}) WITH p MATCH (m:Movie {title: 'The Matrix'}) CREATE (p)-[r:WATCHED {rating: 10}]->(m) RETURN p, r, m">Create Node &amp; Relationship</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="error-banner hidden" id="error-banner" role="alert">
+        <strong id="error-code"></strong>
+        <span id="error-message"></span>
+        <button class="error-close" id="btn-close-error" aria-label="Dismiss error">✕</button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Left Schema Sidebar -->
+      <aside class="sidebar" aria-label="Database Schema">
+        <div class="sidebar-section">
+          <div class="section-title">Node Labels</div>
+          <div class="chip-list" id="schema-labels">
+            <span class="empty-hint">No labels yet</span>
+          </div>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="section-title">Relationship Types</div>
+          <div class="chip-list" id="schema-rel-types">
+            <span class="empty-hint">No relationships yet</span>
+          </div>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="section-title">Property Keys</div>
+          <div class="chip-list" id="schema-props">
+            <span class="empty-hint">None</span>
+          </div>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="section-title">Constraints &amp; Indexes</div>
+          <div class="schema-list" id="schema-constraints">
+            <span class="empty-hint">None</span>
+          </div>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="section-title">Recent Queries</div>
+          <div class="history-list" id="query-history">
+            <span class="empty-hint">No history yet</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Center Result Panel -->
+      <main class="stage">
+        <div class="view-tabs">
+          <div class="tabs-left">
+            <button class="tab active" data-view="graph" id="tab-graph">◉ Graph</button>
+            <button class="tab" data-view="table" id="tab-table">☰ Table</button>
+            <button class="tab" data-view="json" id="tab-json">{ } JSON</button>
+          </div>
+          <div class="tabs-right" id="result-summary">
+            Click <strong>Load Movies Sample</strong> or run a Cypher query
+          </div>
+        </div>
+
+        <!-- Graph Canvas View -->
+        <section class="view-pane active" id="view-graph">
+          <canvas id="graph-canvas"></canvas>
+          <div class="canvas-empty" id="canvas-empty">
+            <div class="empty-card">
+              <div class="empty-icon">◈</div>
+              <h2>Explore your Property Graph</h2>
+              <p>Run a Cypher query above or load the classic Neo4j Movies graph to visualize nodes, relationships, and shortest paths.</p>
+              <button class="btn btn-primary" id="btn-empty-load-sample">✦ Load Movies Sample Graph</button>
+            </div>
+          </div>
+          <div class="canvas-hint">Drag nodes · Scroll to zoom · Double-click node to expand neighbors</div>
+          <div class="canvas-toolbar">
+            <button class="tool-btn" id="btn-zoom-in" title="Zoom In">＋</button>
+            <button class="tool-btn" id="btn-zoom-out" title="Zoom Out">－</button>
+            <button class="tool-btn" id="btn-fit" title="Fit Graph to View">⊡</button>
+            <button class="tool-btn" id="btn-physics" title="Pause / Resume Physics">⏸</button>
+            <button class="tool-btn" id="btn-export-svg" title="Export SVG">SVG</button>
+            <button class="tool-btn" id="btn-export-json" title="Export Graph JSON">JSON</button>
+          </div>
+        </section>
+
+        <!-- Table View -->
+        <section class="view-pane" id="view-table">
+          <div class="table-wrap" id="table-container">
+            <div class="empty-hint pad">Run a query to see tabular results.</div>
+          </div>
+        </section>
+
+        <!-- JSON View -->
+        <section class="view-pane" id="view-json">
+          <div class="json-toolbar">
+            <button class="btn btn-ghost btn-sm" id="btn-copy-json">Copy JSON</button>
+          </div>
+          <pre class="json-pre" id="json-container">{}</pre>
+        </section>
+      </main>
+
+      <!-- Right Property Inspector Drawer -->
+      <aside class="inspector" id="inspector" aria-label="Property Inspector">
+        <div class="inspector-header">
+          <span class="inspector-title">Inspector</span>
+          <span class="inspector-badge" id="inspector-kind">Graph Overview</span>
+        </div>
+        <div class="inspector-body" id="inspector-body">
+          <p class="inspector-placeholder">
+            Click any <strong>node</strong> or <strong>relationship</strong> in the graph canvas to inspect its labels, elementId, and properties, customize label captions/colors, or expand its neighbors.
+          </p>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <script src="/explorer/explorer.js"></script>
+</body>
+</html>

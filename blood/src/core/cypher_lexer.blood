@@ -1,0 +1,270 @@
+namespace neo4blood.core
+
+@derive(Eq, Show)
+pub enum TokenKind {
+    Ident(str),
+    IntLit(i64),
+    FloatLit(f64),
+    StrLit(str),
+    Param(str),
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    Comma,
+    Dot,
+    DotDot,
+    Colon,
+    Semicolon,
+    Pipe,
+    ArrowRight,
+    ArrowLeft,
+    Dash,
+    Plus,
+    Star,
+    Slash,
+    Percent,
+    Eq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eof,
+}
+
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub pos: u64,
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 97 && b <= 122 {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+pub fn lex_cypher(input: str) -> Vec<Token> fails { NeoError } {
+    let toks: Vec<Token> = []
+    let n = input.len()
+    let i: u64 = 0
+    while i < n {
+        let b = input.byte(i)
+        if is_ws(b) {
+            i += 1
+            continue
+        }
+        // Line comment //
+        if b == 47 && i + 1 < n && input.byte(i + 1) == 47 {
+            i += 2
+            while i < n && input.byte(i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        let start = i
+        // Single or double quoted string
+        if b == 39 || b == 34 {
+            let quote = b
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = input.byte(i)
+                if c == 92 && i + 1 < n {
+                    let nxt = input.byte(i + 1)
+                    if nxt == 110 { buf.push_byte(10) }
+                    else if nxt == 114 { buf.push_byte(13) }
+                    else if nxt == 116 { buf.push_byte(9) }
+                    else { buf.push_byte(nxt) }
+                    i += 2
+                } else if c == quote {
+                    i += 1
+                    closed = true
+                    break
+                } else {
+                    buf.push_byte(c)
+                    i += 1
+                }
+            }
+            if !closed {
+                fail NeoError.syntax("Unterminated string literal at offset $start")
+            }
+            let s = buf.to_str() catch { _ => fail NeoError.syntax("Invalid UTF-8 in string literal") }
+            toks.push(Token { kind: .StrLit(s), pos: start })
+            continue
+        }
+        // Backtick-quoted identifier
+        if b == 96 {
+            i += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = input.byte(i)
+                if c == 96 {
+                    if i + 1 < n && input.byte(i + 1) == 96 {
+                        buf.push_byte(96)
+                        i += 2
+                    } else {
+                        i += 1
+                        closed = true
+                        break
+                    }
+                } else {
+                    buf.push_byte(c)
+                    i += 1
+                }
+            }
+            if !closed {
+                fail NeoError.syntax("Unterminated backtick identifier at offset $start")
+            }
+            let name = buf.to_str() catch { _ => fail NeoError.syntax("Invalid UTF-8 in identifier") }
+            toks.push(Token { kind: .Ident(name), pos: start })
+            continue
+        }
+        // Parameter $name
+        if b == 36 {
+            i += 1
+            let pstart = i
+            while i < n && is_ident_cont(input.byte(i)) {
+                i += 1
+            }
+            if i == pstart {
+                fail NeoError.syntax("Expected parameter name after '$' at offset $start")
+            }
+            let pname = input[pstart..i].clone()
+            toks.push(Token { kind: .Param(pname), pos: start })
+            continue
+        }
+        // Numbers
+        if is_digit(b) {
+            let is_float = false
+            while i < n && is_digit(input.byte(i)) {
+                i += 1
+            }
+            if i + 1 < n && input.byte(i) == 46 && is_digit(input.byte(i + 1)) {
+                is_float = true
+                i += 1
+                while i < n && is_digit(input.byte(i)) {
+                    i += 1
+                }
+            }
+            let raw = input[start..i]
+            if is_float {
+                let fv = std.num.parse_f64(raw) catch { _ => fail NeoError.syntax("Invalid float literal '$raw'") }
+                toks.push(Token { kind: .FloatLit(fv), pos: start })
+            } else {
+                let iv = std.num.parse_i64(raw) catch { _ => fail NeoError.syntax("Invalid integer literal '$raw'") }
+                toks.push(Token { kind: .IntLit(iv), pos: start })
+            }
+            continue
+        }
+        // Identifiers / keywords
+        if is_ident_start(b) {
+            while i < n && is_ident_cont(input.byte(i)) {
+                i += 1
+            }
+            let word = input[start..i].clone()
+            toks.push(Token { kind: .Ident(word), pos: start })
+            continue
+        }
+        // Two-char punctuation
+        if b == 45 && i + 1 < n && input.byte(i + 1) == 62 {
+            toks.push(Token { kind: .ArrowRight, pos: start })
+            i += 2
+            continue
+        }
+        if b == 60 && i + 1 < n && input.byte(i + 1) == 45 {
+            toks.push(Token { kind: .ArrowLeft, pos: start })
+            i += 2
+            continue
+        }
+        if b == 60 && i + 1 < n && input.byte(i + 1) == 62 {
+            toks.push(Token { kind: .NotEq, pos: start })
+            i += 2
+            continue
+        }
+        if b == 33 && i + 1 < n && input.byte(i + 1) == 61 {
+            toks.push(Token { kind: .NotEq, pos: start })
+            i += 2
+            continue
+        }
+        if b == 60 && i + 1 < n && input.byte(i + 1) == 61 {
+            toks.push(Token { kind: .Le, pos: start })
+            i += 2
+            continue
+        }
+        if b == 62 && i + 1 < n && input.byte(i + 1) == 61 {
+            toks.push(Token { kind: .Ge, pos: start })
+            i += 2
+            continue
+        }
+        if b == 46 && i + 1 < n && input.byte(i + 1) == 46 {
+            toks.push(Token { kind: .DotDot, pos: start })
+            i += 2
+            continue
+        }
+        // Single-char punctuation
+        if b == 40 { toks.push(Token { kind: .LParen, pos: start }); i += 1; continue }
+        if b == 41 { toks.push(Token { kind: .RParen, pos: start }); i += 1; continue }
+        if b == 91 { toks.push(Token { kind: .LBracket, pos: start }); i += 1; continue }
+        if b == 93 { toks.push(Token { kind: .RBracket, pos: start }); i += 1; continue }
+        if b == 123 { toks.push(Token { kind: .LBrace, pos: start }); i += 1; continue }
+        if b == 125 { toks.push(Token { kind: .RBrace, pos: start }); i += 1; continue }
+        if b == 44 { toks.push(Token { kind: .Comma, pos: start }); i += 1; continue }
+        if b == 46 { toks.push(Token { kind: .Dot, pos: start }); i += 1; continue }
+        if b == 58 { toks.push(Token { kind: .Colon, pos: start }); i += 1; continue }
+        if b == 59 { toks.push(Token { kind: .Semicolon, pos: start }); i += 1; continue }
+        if b == 124 { toks.push(Token { kind: .Pipe, pos: start }); i += 1; continue }
+        if b == 45 { toks.push(Token { kind: .Dash, pos: start }); i += 1; continue }
+        if b == 43 { toks.push(Token { kind: .Plus, pos: start }); i += 1; continue }
+        if b == 42 { toks.push(Token { kind: .Star, pos: start }); i += 1; continue }
+        if b == 47 { toks.push(Token { kind: .Slash, pos: start }); i += 1; continue }
+        if b == 37 { toks.push(Token { kind: .Percent, pos: start }); i += 1; continue }
+        if b == 61 { toks.push(Token { kind: .Eq, pos: start }); i += 1; continue }
+        if b == 60 { toks.push(Token { kind: .Lt, pos: start }); i += 1; continue }
+        if b == 62 { toks.push(Token { kind: .Gt, pos: start }); i += 1; continue }
+        fail NeoError.syntax("Unexpected character (byte $b) at offset $start")
+    }
+    toks.push(Token { kind: .Eof, pos: n })
+    toks
+}

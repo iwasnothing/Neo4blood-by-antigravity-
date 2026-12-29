@@ -1,0 +1,6 @@
+Package {
+    name: "neo4blood"
+    version: "0.1.0"
+    entry: "neo4blood.main"
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

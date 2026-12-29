@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Neo4j Query API v2 Request & Response Schema",
+  "type": "object",
+  "definitions": {
+    "QueryRequest": {
+      "type": "object",
+      "required": ["statement"],
+      "properties": {
+        "statement": { "type": "string" },
+        "parameters": { "type": "object" },
+        "includeCounters": { "type": "boolean", "default": false }
+      }
+    },
+    "QueryResponse": {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "object",
+          "required": ["fields", "values"],
+          "properties": {
+            "fields": { "type": "array", "items": { "type": "string" } },
+            "values": { "type": "array", "items": { "type": "array" } }
+          }
+        },
+        "counters": { "type": "object" },
+        "bookmarks": { "type": "array", "items": { "type": "string" } },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["code", "message"],
+            "properties": {
+              "code": { "type": "string" },
+              "gqlStatus": { "type": "string" },
+              "message": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

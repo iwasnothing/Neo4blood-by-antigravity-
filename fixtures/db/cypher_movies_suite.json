@@ -1,0 +1,21 @@
+{
+  "description": "Core Cypher CRUD, traversal, MERGE, aggregation, constraint, and Explorer projection golden fixture",
+  "statements": [
+    {
+      "cypher": "CREATE (keanu:Person {name: 'Keanu Reeves', born: 1964})-[:ACTED_IN {roles: ['Neo']}]->(matrix:Movie {title: 'The Matrix', released: 1999}) RETURN keanu.name AS actor, matrix.title AS movie",
+      "expected_fields": ["actor", "movie"],
+      "expected_rows": [["Keanu Reeves", "The Matrix"]],
+      "expected_counters": { "nodes_created": 2, "relationships_created": 1 }
+    },
+    {
+      "cypher": "MATCH (p:Person)-[r:ACTED_IN]->(m:Movie) WHERE m.released >= 1999 RETURN p.name AS name, type(r) AS rel, m.title AS title",
+      "expected_fields": ["name", "rel", "title"],
+      "expected_rows": [["Keanu Reeves", "ACTED_IN", "The Matrix"]]
+    },
+    {
+      "cypher": "MATCH (p:Person) RETURN count(p) AS total",
+      "expected_fields": ["total"],
+      "expected_rows": [[1]]
+    }
+  ]
+}

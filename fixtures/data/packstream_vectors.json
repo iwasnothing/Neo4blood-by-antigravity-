@@ -1,0 +1,27 @@
+{
+  "description": "PackStream v1 golden binary vectors matching org.neo4j.packstream.io.TypeMarker and PackstreamBuf",
+  "vectors": [
+    { "name": "null", "hex": "c0" },
+    { "name": "false", "hex": "c2" },
+    { "name": "true", "hex": "c3" },
+    { "name": "tiny_int_zero", "hex": "00" },
+    { "name": "tiny_int_42", "hex": "2a" },
+    { "name": "tiny_int_neg1", "hex": "ff" },
+    { "name": "tiny_int_neg16", "hex": "f0" },
+    { "name": "int8_neg17", "hex": "c8ef" },
+    { "name": "int16_1000", "hex": "c903e8" },
+    { "name": "tiny_str_hi", "hex": "826869" },
+    { "name": "empty_list", "hex": "90" },
+    { "name": "empty_map", "hex": "a0" },
+    { "name": "bolt_hello_empty", "hex": "b101a0" },
+    { "name": "bolt_success_empty", "hex": "b170a0" },
+    { "name": "bolt_goodbye", "hex": "b002" },
+    { "name": "bolt_reset", "hex": "b00f" }
+  ],
+  "bolt_handshake": {
+    "client_magic_v54": "6060b01700000405000003050000000500000000",
+    "server_selected_v54": "00000405",
+    "client_unsupported": "6060b01700000001000000000000000000000000",
+    "server_rejected": "00000000"
+  }
+}

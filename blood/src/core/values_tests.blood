@@ -1,0 +1,136 @@
+namespace neo4blood.core
+
+test "TC-VAL-002 golden 3-valued equality matrix" {
+    assert cypher_eq(.Null, .Null) == .Undefined
+    assert cypher_eq(.Null, .Int(1)) == .Undefined
+    assert cypher_eq(.Int(42), .Float(42.0)) == .True
+    assert cypher_eq(.Int(42), .Str("42")) == .False
+    assert cypher_eq(.Str("neo4j"), .Str("neo4j")) == .True
+    assert cypher_eq(.Bool(true), .Bool(false)) == .False
+    let l1 = CypherValue.List([.Int(1), .Null])
+    let l2 = CypherValue.List([.Int(2), .Int(2)])
+    let l3 = CypherValue.List([.Int(1), .Int(2)])
+    let l4 = CypherValue.List([.Int(1), .Null])
+    assert cypher_eq(l1, l2) == .False
+    assert cypher_eq(l1, l3) == .Undefined
+    assert cypher_eq(l1, l4) == .Undefined
+    let ln1 = CypherValue.List([.Int(1), .Int(2)])
+    let ln2 = CypherValue.List([.Float(1.0), .Float(2.0)])
+    assert cypher_eq(ln1, ln2) == .True
+}
+
+test "TC-VAL-003 Neo4j ORDER BY total ordering" {
+    let vals: Vec<CypherValue> = [
+        .Map([]),
+        .List([]),
+        .Str("a"),
+        .Str("b"),
+        .Bool(false),
+        .Bool(true),
+        .Int(-10),
+        .Float(3.5),
+        .Int(100),
+        .Null,
+    ]
+    for i in 0..(vals.len() - 1) {
+        assert cypher_cmp(vals[i], vals[i + 1]) == .Less
+        assert cypher_cmp(vals[i + 1], vals[i]) == .Greater
+    }
+    assert cypher_cmp(.Int(5), .Float(5.0)) == .Equal
+    assert cypher_cmp(.Null, .Null) == .Equal
+}
+
+test "TC-VAL-004 Kleene 3-valued logic" {
+    assert and3(.True, .Undefined) == .Undefined
+    assert and3(.False, .Undefined) == .False
+    assert and3(.True, .True) == .True
+    assert or3(.True, .Undefined) == .True
+    assert or3(.False, .Undefined) == .Undefined
+    assert or3(.False, .False) == .False
+    assert not3(.True) == .False
+    assert not3(.False) == .True
+    assert not3(.Undefined) == .Undefined
+    assert xor3(.True, .False) == .True
+    assert xor3(.True, .True) == .False
+    assert xor3(.True, .Undefined) == .Undefined
+}
+
+test "TC-VAL-005 element id v1 formatting" {
+    let eid = format_element_id("00000000-0000-0000-0000-000000000000", 42)
+    assert eid == "4:00000000-0000-0000-0000-000000000000:42"
+}
+
+test "TC-VAL-006 json serialization" {
+    assert value_to_json(.Null) == "null"
+    assert value_to_json(.Bool(true)) == "true"
+    assert value_to_json(.Int(-7)) == "-7"
+    assert value_to_json(.Str("hi \"neo\"")) == "\"hi \\\"neo\\\"\""
+    let m = CypherValue.Map([PropEntry { key: "k", value: .Int(1) }])
+    assert value_to_json(m) == "{\"k\":1}"
+}
+
+test "TC-PROP-VAL-001 cypher_cmp antisymmetry and cypher_eq symmetry" (seed: u64, mut t: std.Tape) {
+    let a_num = (t.pick(200).to_i64()) - 100
+    let b_num = (t.pick(200).to_i64()) - 100
+    let va = CypherValue.Int(a_num)
+    let vb = CypherValue.Int(b_num)
+    assert cypher_eq(va, vb) == cypher_eq(vb, va)
+    let c1 = cypher_cmp(va, vb)
+    let c2 = cypher_cmp(vb, va)
+    match c1 {
+        .Less => assert c2 == .Greater
+        .Greater => assert c2 == .Less
+        .Equal => assert c2 == .Equal
+    }
+}
+
+test "TC-SCH-001 token registry and schema constraints" {
+    let reg = TokenRegistry.new()
+    let id0 = reg.get_or_create("Person")
+    let id1 = reg.get_or_create("Movie")
+    let id0_again = reg.get_or_create("Person")
+    assert id0 == 0
+    assert id1 == 1
+    assert id0_again == 0
+    assert reg.lookup_name(1) == .Some("Movie")
+
+    let cat = SchemaCatalog.new()
+    let con = ConstraintDef {
+        name: "person_name_unique",
+        kind: .NodePropertyUniqueness,
+        entity_token: "Person",
+        property_key: "name",
+    }
+    cat.add_constraint(con.clone(), false)?
+    cat.add_constraint(con.clone(), true)?
+    let dup_res = try cat.add_constraint(con, false)
+    assert dup_res.is_err()
+}
+
+test "TC-CFG-001 neo4j.conf parsing and Port refinement" {
+    assert Port.check(0) is .None
+    assert Port.check(7687) is .Some(_)
+    let raw = "# Neo4j config\nserver.bolt.listen_address=0.0.0.0:7688\nserver.http.listen_address=127.0.0.1:7475\ndbms.security.auth_enabled=true\nserver.directories.data=/tmp/neo4blood\n"
+    let cfg = DbConfig.parse_conf(raw)?
+    assert cfg.bolt_port == 7688
+    assert cfg.http_port == 7475
+    assert cfg.auth_enabled == true
+    assert cfg.data_dir == "/tmp/neo4blood"
+}
+
+test "TC-ERR-001 GQL status codes and HTTP statuses" {
+    let e1 = NeoError.syntax("bad token")
+    assert e1.code == "Neo.ClientError.Statement.SyntaxError"
+    assert e1.gql_status == "42I06"
+    assert e1.http_status == 400
+
+    let e2 = NeoError.constraint("duplicate key")
+    assert e2.code == "Neo.ClientError.Schema.ConstraintValidationFailed"
+    assert e2.gql_status == "22N77"
+    assert e2.http_status == 400
+
+    let e3 = NeoError.unauthorized("bad credentials")
+    assert e3.code == "Neo.ClientError.Security.Unauthorized"
+    assert e3.gql_status == "42NFF"
+    assert e3.http_status == 401
+}

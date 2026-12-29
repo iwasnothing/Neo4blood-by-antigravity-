@@ -1,0 +1,980 @@
+namespace neo4blood.core
+
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Or,
+    Xor,
+    And,
+    Eq,
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    StartsWith,
+    EndsWith,
+    Contains,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnaryOp {
+    Not,
+    Neg,
+    IsNull,
+    IsNotNull,
+}
+
+@derive(Eq, Show)
+pub struct MapEntryExpr {
+    pub key: str,
+    pub value: Expr,
+}
+
+@derive(Eq, Show)
+pub struct CaseBranch {
+    pub when_expr: Expr,
+    pub then_expr: Expr,
+}
+
+@derive(Eq, Show)
+pub enum Expr {
+    LitNull,
+    LitBool(bool),
+    LitInt(i64),
+    LitFloat(f64),
+    LitStr(str),
+    Param(str),
+    Var(str),
+    Star,
+    ListLit(Vec<Expr>),
+    MapLit(Vec<MapEntryExpr>),
+    Prop { target: Box<Expr>, key: str },
+    Index { target: Box<Expr>, index: Box<Expr> },
+    Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
+    Unary { op: UnaryOp, expr: Box<Expr> },
+    FuncCall { name: str, distinct: bool, args: Vec<Expr> },
+    Case { subject: Option<Box<Expr>>, branches: Vec<CaseBranch>, else_expr: Option<Box<Expr>> },
+    HasLabel { target: Box<Expr>, label: str },
+}
+
+@derive(Eq, Show)
+pub struct NodePattern {
+    pub var_name: Option<str>,
+    pub labels: Vec<str>,
+    pub props: Vec<MapEntryExpr>,
+}
+
+@derive(Eq, Show)
+pub struct RelPattern {
+    pub var_name: Option<str>,
+    pub rel_types: Vec<str>,
+    pub dir: Direction,
+    pub min_hops: u64,
+    pub max_hops: u64,
+    pub is_var_len: bool,
+    pub props: Vec<MapEntryExpr>,
+}
+
+@derive(Eq, Show)
+pub struct PathPattern {
+    pub path_var: Option<str>,
+    pub shortest_path: bool,
+    pub start: NodePattern,
+    pub steps: Vec<(RelPattern, NodePattern)>,
+}
+
+@derive(Eq, Show)
+pub struct ReturnItem {
+    pub expr: Expr,
+    pub alias: str,
+}
+
+@derive(Eq, Show)
+pub struct OrderItem {
+    pub expr: Expr,
+    pub desc: bool,
+}
+
+@derive(Eq, Show)
+pub enum SetAction {
+    SetProp { var_name: str, key: str, value: Expr },
+    SetLabel { var_name: str, label: str },
+}
+
+@derive(Eq, Show)
+pub enum RemoveAction {
+    RemoveProp { var_name: str, key: str },
+    RemoveLabel { var_name: str, label: str },
+}
+
+@derive(Eq, Show)
+pub enum Clause {
+    Match { optional: bool, patterns: Vec<PathPattern>, where_expr: Option<Expr> },
+    Create { patterns: Vec<PathPattern> },
+    Merge { pattern: PathPattern, on_create: Vec<SetAction>, on_match: Vec<SetAction> },
+    Set { actions: Vec<SetAction> },
+    Remove { actions: Vec<RemoveAction> },
+    Delete { detach: bool, exprs: Vec<Expr> },
+    Unwind { expr: Expr, alias: str },
+    With { distinct: bool, items: Vec<ReturnItem>, where_expr: Option<Expr>, order_by: Vec<OrderItem>, skip: Option<Expr>, limit: Option<Expr> },
+    Return { distinct: bool, items: Vec<ReturnItem>, order_by: Vec<OrderItem>, skip: Option<Expr>, limit: Option<Expr> },
+}
+
+@derive(Eq, Show)
+pub enum Statement {
+    Query { explain: bool, parts: Vec<Vec<Clause>>, union_all: bool },
+    CreateIndex { def: IndexDef, if_not_exists: bool },
+    DropIndex { name: str, if_exists: bool },
+    CreateConstraint { def: ConstraintDef, if_not_exists: bool },
+    DropConstraint { name: str, if_exists: bool },
+}
+
+priv struct Parser {
+    tokens: Vec<Token>,
+    pos: u64,
+}
+
+priv fn Parser.peek(p: Parser) -> Token {
+    if p.pos < p.tokens.len() {
+        p.tokens[p.pos].clone()
+    } else {
+        Token { kind: .Eof, pos: 0 }
+    }
+}
+
+priv fn Parser.peek_at(p: Parser, offset: u64) -> Token {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() {
+        p.tokens[idx].clone()
+    } else {
+        Token { kind: .Eof, pos: 0 }
+    }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.peek()
+    if p.pos < p.tokens.len() {
+        p.pos += 1
+    }
+    t
+}
+
+priv fn Parser.is_kw(p: Parser, kw: str) -> bool {
+    match p.peek().kind {
+        .Ident(w) => ascii_upper(w) == kw
+        _ => false
+    }
+}
+
+priv fn Parser.is_kw_at(p: Parser, offset: u64, kw: str) -> bool {
+    match p.peek_at(offset).kind {
+        .Ident(w) => ascii_upper(w) == kw
+        _ => false
+    }
+}
+
+priv fn Parser.eat_kw(mut p: Parser, kw: str) -> bool {
+    if p.is_kw(kw) {
+        let _ = p.advance()
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Parser.expect_kw(mut p: Parser, kw: str) fails { NeoError } {
+    if !p.eat_kw(kw) {
+        let t = p.peek()
+        fail NeoError.syntax("Expected keyword '$kw' at offset ${t.pos}")
+    }
+}
+
+priv fn Parser.expect_ident(mut p: Parser) -> str fails { NeoError } {
+    let t = p.advance()
+    match t.kind {
+        .Ident(s) => s
+        _ => fail NeoError.syntax("Expected identifier at offset ${t.pos}")
+    }
+}
+
+priv fn is_clause_start(p: Parser) -> bool {
+    p.is_kw("MATCH") || p.is_kw("OPTIONAL") || p.is_kw("CREATE") || p.is_kw("MERGE")
+        || p.is_kw("SET") || p.is_kw("REMOVE") || p.is_kw("DELETE") || p.is_kw("DETACH")
+        || p.is_kw("UNWIND") || p.is_kw("WITH") || p.is_kw("RETURN") || p.is_kw("UNION")
+        || p.is_kw("ON") || p.is_kw("WHERE") || p.is_kw("ORDER") || p.is_kw("SKIP") || p.is_kw("LIMIT")
+}
+
+priv fn Parser.parse_props_map(mut p: Parser) -> Vec<MapEntryExpr> fails { NeoError } {
+    let entries: Vec<MapEntryExpr> = []
+    let _ = p.advance() // consume '{'
+    if p.peek().kind == .RBrace {
+        let _ = p.advance()
+        return entries
+    }
+    while true {
+        let key = p.expect_ident()?
+        if p.advance().kind != .Colon {
+            fail NeoError.syntax("Expected ':' after map key '$key'")
+        }
+        let val = p.parse_expr()?
+        entries.push(MapEntryExpr { key: key, value: val })
+        if p.peek().kind == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    if p.advance().kind != .RBrace {
+        fail NeoError.syntax("Expected '}' to close map literal")
+    }
+    entries
+}
+
+priv fn Parser.parse_node_pattern(mut p: Parser) -> NodePattern fails { NeoError } {
+    if p.advance().kind != .LParen {
+        fail NeoError.syntax("Expected '(' to start node pattern")
+    }
+    let var_name: Option<str> = .None
+    if p.peek().kind is .Ident(_) {
+        var_name = .Some(p.expect_ident()?)
+    }
+    let labels: Vec<str> = []
+    while p.peek().kind == .Colon {
+        let _ = p.advance()
+        labels.push(p.expect_ident()?)
+    }
+    let props: Vec<MapEntryExpr> = []
+    if p.peek().kind == .LBrace {
+        props = p.parse_props_map()?
+    }
+    if p.advance().kind != .RParen {
+        fail NeoError.syntax("Expected ')' to close node pattern")
+    }
+    NodePattern { var_name: var_name, labels: labels, props: props }
+}
+
+priv fn Parser.parse_rel_pattern(mut p: Parser) -> RelPattern fails { NeoError } {
+    let left_arrow = false
+    if p.peek().kind == .ArrowLeft {
+        let _ = p.advance()
+        left_arrow = true
+    } else if p.peek().kind == .Dash {
+        let _ = p.advance()
+    } else {
+        fail NeoError.syntax("Expected '-' or '<-' in relationship pattern")
+    }
+    let var_name: Option<str> = .None
+    let rel_types: Vec<str> = []
+    let min_hops: u64 = 1
+    let max_hops: u64 = 1
+    let is_var_len = false
+    let props: Vec<MapEntryExpr> = []
+    if p.peek().kind == .LBracket {
+        let _ = p.advance()
+        if p.peek().kind is .Ident(_) {
+            var_name = .Some(p.expect_ident()?)
+        }
+        if p.peek().kind == .Colon {
+            let _ = p.advance()
+            rel_types.push(p.expect_ident()?)
+            while p.peek().kind == .Pipe {
+                let _ = p.advance()
+                if p.peek().kind == .Colon {
+                    let _ = p.advance()
+                }
+                rel_types.push(p.expect_ident()?)
+            }
+        }
+        if p.peek().kind == .Star {
+            let _ = p.advance()
+            is_var_len = true
+            min_hops = 1
+            max_hops = 16
+            if p.peek().kind is .IntLit(v) {
+                let _ = p.advance()
+                min_hops = if v < 0 { 0 } else { v.to_u64() }
+                if p.peek().kind == .DotDot {
+                    let _ = p.advance()
+                    if p.peek().kind is .IntLit(v2) {
+                        let _ = p.advance()
+                        max_hops = if v2 < 0 { 0 } else { v2.to_u64() }
+                    } else {
+                        max_hops = 16
+                    }
+                } else {
+                    max_hops = min_hops
+                }
+            } else if p.peek().kind == .DotDot {
+                let _ = p.advance()
+                min_hops = 1
+                if p.peek().kind is .IntLit(v2) {
+                    let _ = p.advance()
+                    max_hops = if v2 < 0 { 0 } else { v2.to_u64() }
+                }
+            }
+        }
+        if p.peek().kind == .LBrace {
+            props = p.parse_props_map()?
+        }
+        if p.advance().kind != .RBracket {
+            fail NeoError.syntax("Expected ']' to close relationship pattern")
+        }
+    }
+    let right_arrow = false
+    if p.peek().kind == .ArrowRight {
+        let _ = p.advance()
+        right_arrow = true
+    } else if p.peek().kind == .Dash {
+        let _ = p.advance()
+    } else {
+        fail NeoError.syntax("Expected '-' or '->' after relationship pattern")
+    }
+    let dir: Direction = if left_arrow && !right_arrow {
+        .Incoming
+    } else if right_arrow && !left_arrow {
+        .Outgoing
+    } else {
+        .Both
+    }
+    RelPattern {
+        var_name: var_name,
+        rel_types: rel_types,
+        dir: dir,
+        min_hops: min_hops,
+        max_hops: max_hops,
+        is_var_len: is_var_len,
+        props: props,
+    }
+}
+
+priv fn Parser.parse_path_pattern(mut p: Parser) -> PathPattern fails { NeoError } {
+    let path_var: Option<str> = .None
+    if p.peek().kind is .Ident(_) && p.peek_at(1).kind == .Eq {
+        path_var = .Some(p.expect_ident()?)
+        let _ = p.advance() // consume '='
+    }
+    let shortest = false
+    if p.is_kw("SHORTESTPATH") {
+        let _ = p.advance()
+        shortest = true
+        if p.advance().kind != .LParen {
+            fail NeoError.syntax("Expected '(' after shortestPath")
+        }
+    }
+    let start = p.parse_node_pattern()?
+    let steps: Vec<(RelPattern, NodePattern)> = []
+    while p.peek().kind == .Dash || p.peek().kind == .ArrowLeft {
+        let rp = p.parse_rel_pattern()?
+        let np = p.parse_node_pattern()?
+        steps.push((rp, np))
+    }
+    if shortest {
+        if p.advance().kind != .RParen {
+            fail NeoError.syntax("Expected ')' to close shortestPath(...)")
+        }
+    }
+    PathPattern { path_var: path_var, shortest_path: shortest, start: start, steps: steps }
+}
+
+priv fn Parser.parse_pattern_list(mut p: Parser) -> Vec<PathPattern> fails { NeoError } {
+    let list: Vec<PathPattern> = []
+    list.push(p.parse_path_pattern()?)
+    while p.peek().kind == .Comma {
+        let _ = p.advance()
+        list.push(p.parse_path_pattern()?)
+    }
+    list
+}
+
+priv fn Parser.parse_expr(mut p: Parser) -> Expr fails { NeoError } {
+    p.parse_or()?
+}
+
+priv fn Parser.parse_or(mut p: Parser) -> Expr fails { NeoError } {
+    let lhs = p.parse_xor()?
+    while p.eat_kw("OR") {
+        let rhs = p.parse_xor()?
+        lhs = .Binary { op: .Or, left: Box.new(move lhs), right: Box.new(move rhs) }
+    }
+    lhs
+}
+
+priv fn Parser.parse_xor(mut p: Parser) -> Expr fails { NeoError } {
+    let lhs = p.parse_and()?
+    while p.eat_kw("XOR") {
+        let rhs = p.parse_and()?
+        lhs = .Binary { op: .Xor, left: Box.new(move lhs), right: Box.new(move rhs) }
+    }
+    lhs
+}
+
+priv fn Parser.parse_and(mut p: Parser) -> Expr fails { NeoError } {
+    let lhs = p.parse_not()?
+    while p.eat_kw("AND") {
+        let rhs = p.parse_not()?
+        lhs = .Binary { op: .And, left: Box.new(move lhs), right: Box.new(move rhs) }
+    }
+    lhs
+}
+
+priv fn Parser.parse_not(mut p: Parser) -> Expr fails { NeoError } {
+    if p.eat_kw("NOT") {
+        let inner = p.parse_not()?
+        return .Unary { op: .Not, expr: Box.new(move inner) }
+    }
+    p.parse_cmp()?
+}
+
+priv fn Parser.parse_cmp(mut p: Parser) -> Expr fails { NeoError } {
+    let lhs = p.parse_add()?
+    while true {
+        if p.peek().kind == .Eq {
+            let _ = p.advance()
+            let rhs = p.parse_add()?
+            lhs = .Binary { op: .Eq, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.peek().kind == .NotEq {
+            let _ = p.advance()
+            let rhs = p.parse_add()?
+            lhs = .Binary { op: .NotEq, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.peek().kind == .Lt {
+            let _ = p.advance()
+            let rhs = p.parse_add()?
+            lhs = .Binary { op: .Lt, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.peek().kind == .Le {
+            let _ = p.advance()
+            let rhs = p.parse_add()?
+            lhs = .Binary { op: .Le, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.peek().kind == .Gt {
+            let _ = p.advance()
+            let rhs = p.parse_add()?
+            lhs = .Binary { op: .Gt, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.peek().kind == .Ge {
+            let _ = p.advance()
+            let rhs = p.parse_add()?
+            lhs = .Binary { op: .Ge, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.eat_kw("IN") {
+            let rhs = p.parse_add()?
+            lhs = .Binary { op: .In, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.eat_kw("CONTAINS") {
+            let rhs = p.parse_add()?
+            lhs = .Binary { op: .Contains, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.is_kw("STARTS") && p.is_kw_at(1, "WITH") {
+            let _ = p.advance()
+            let _ = p.advance()
+            let rhs = p.parse_add()?
+            lhs = .Binary { op: .StartsWith, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.is_kw("ENDS") && p.is_kw_at(1, "WITH") {
+            let _ = p.advance()
+            let _ = p.advance()
+            let rhs = p.parse_add()?
+            lhs = .Binary { op: .EndsWith, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.is_kw("IS") {
+            let _ = p.advance()
+            if p.eat_kw("NOT") {
+                p.expect_kw("NULL")?
+                lhs = .Unary { op: .IsNotNull, expr: Box.new(move lhs) }
+            } else {
+                p.expect_kw("NULL")?
+                lhs = .Unary { op: .IsNull, expr: Box.new(move lhs) }
+            }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn Parser.parse_add(mut p: Parser) -> Expr fails { NeoError } {
+    let lhs = p.parse_mul()?
+    while true {
+        if p.peek().kind == .Plus {
+            let _ = p.advance()
+            let rhs = p.parse_mul()?
+            lhs = .Binary { op: .Add, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.peek().kind == .Dash {
+            let _ = p.advance()
+            let rhs = p.parse_mul()?
+            lhs = .Binary { op: .Sub, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn Parser.parse_mul(mut p: Parser) -> Expr fails { NeoError } {
+    let lhs = p.parse_unary()?
+    while true {
+        if p.peek().kind == .Star {
+            let _ = p.advance()
+            let rhs = p.parse_unary()?
+            lhs = .Binary { op: .Mul, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.peek().kind == .Slash {
+            let _ = p.advance()
+            let rhs = p.parse_unary()?
+            lhs = .Binary { op: .Div, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else if p.peek().kind == .Percent {
+            let _ = p.advance()
+            let rhs = p.parse_unary()?
+            lhs = .Binary { op: .Mod, left: Box.new(move lhs), right: Box.new(move rhs) }
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+priv fn Parser.parse_unary(mut p: Parser) -> Expr fails { NeoError } {
+    if p.peek().kind == .Dash {
+        let _ = p.advance()
+        let inner = p.parse_unary()?
+        return .Unary { op: .Neg, expr: Box.new(move inner) }
+    }
+    p.parse_postfix()?
+}
+
+priv fn Parser.parse_postfix(mut p: Parser) -> Expr fails { NeoError } {
+    let expr = p.parse_primary()?
+    while true {
+        if p.peek().kind == .Dot {
+            let _ = p.advance()
+            let key = p.expect_ident()?
+            expr = .Prop { target: Box.new(move expr), key: key }
+        } else if p.peek().kind == .LBracket {
+            let _ = p.advance()
+            let idx = p.parse_expr()?
+            if p.advance().kind != .RBracket {
+                fail NeoError.syntax("Expected ']' after list index")
+            }
+            expr = .Index { target: Box.new(move expr), index: Box.new(move idx) }
+        } else if p.peek().kind == .Colon {
+            let _ = p.advance()
+            let lbl = p.expect_ident()?
+            expr = .HasLabel { target: Box.new(move expr), label: lbl }
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn Parser.parse_primary(mut p: Parser) -> Expr fails { NeoError } {
+    let tok = p.peek()
+    match tok.kind {
+        .IntLit(n) => {
+            let _ = p.advance()
+            .LitInt(n)
+        }
+        .FloatLit(f) => {
+            let _ = p.advance()
+            .LitFloat(f)
+        }
+        .StrLit(s) => {
+            let _ = p.advance()
+            .LitStr(s)
+        }
+        .Param(name) => {
+            let _ = p.advance()
+            .Param(name)
+        }
+        .Star => {
+            let _ = p.advance()
+            .Star
+        }
+        .LParen => {
+            let _ = p.advance()
+            let inner = p.parse_expr()?
+            if p.advance().kind != .RParen {
+                fail NeoError.syntax("Expected ')'")
+            }
+            inner
+        }
+        .LBracket => {
+            let _ = p.advance()
+            let elems: Vec<Expr> = []
+            if p.peek().kind != .RBracket {
+                while true {
+                    elems.push(p.parse_expr()?)
+                    if p.peek().kind == .Comma {
+                        let _ = p.advance()
+                    } else {
+                        break
+                    }
+                }
+            }
+            if p.advance().kind != .RBracket {
+                fail NeoError.syntax("Expected ']' to close list literal")
+            }
+            .ListLit(elems)
+        }
+        .LBrace => {
+            let entries = p.parse_props_map()?
+            .MapLit(entries)
+        }
+        .Ident(w) => {
+            let up = ascii_upper(w)
+            if up == "NULL" {
+                let _ = p.advance()
+                return .LitNull
+            }
+            if up == "TRUE" {
+                let _ = p.advance()
+                return .LitBool(true)
+            }
+            if up == "FALSE" {
+                let _ = p.advance()
+                return .LitBool(false)
+            }
+            if up == "CASE" {
+                let _ = p.advance()
+                let subject: Option<Box<Expr>> = if !p.is_kw("WHEN") {
+                    .Some(Box.new(p.parse_expr()?))
+                } else {
+                    .None
+                }
+                let branches: Vec<CaseBranch> = []
+                while p.eat_kw("WHEN") {
+                    let we = p.parse_expr()?
+                    p.expect_kw("THEN")?
+                    let te = p.parse_expr()?
+                    branches.push(CaseBranch { when_expr: we, then_expr: te })
+                }
+                let else_e: Option<Box<Expr>> = if p.eat_kw("ELSE") {
+                    .Some(Box.new(p.parse_expr()?))
+                } else {
+                    .None
+                }
+                p.expect_kw("END")?
+                return .Case { subject: subject, branches: branches, else_expr: else_e }
+            }
+            let _ = p.advance()
+            if p.peek().kind == .LParen {
+                let _ = p.advance()
+                let distinct = p.eat_kw("DISTINCT")
+                let args: Vec<Expr> = []
+                if p.peek().kind != .RParen {
+                    while true {
+                        args.push(p.parse_expr()?)
+                        if p.peek().kind == .Comma {
+                            let _ = p.advance()
+                        } else {
+                            break
+                        }
+                    }
+                }
+                if p.advance().kind != .RParen {
+                    fail NeoError.syntax("Expected ')' after arguments to '$w'")
+                }
+                return .FuncCall { name: ascii_lower(w), distinct: distinct, args: args }
+            }
+            .Var(w)
+        }
+        _ => fail NeoError.syntax("Unexpected token in expression at offset ${tok.pos}")
+    }
+}
+
+priv fn expr_default_alias(e: Expr) -> str {
+    match e {
+        .Var(v) => v.clone()
+        .Prop { target, key } => {
+            let base = expr_default_alias(target.get())
+            "$base.$key"
+        }
+        .FuncCall { name, .. } => "$name(...)"
+        .Star => "*"
+        _ => "expr"
+    }
+}
+
+priv fn Parser.parse_return_items(mut p: Parser) -> Vec<ReturnItem> fails { NeoError } {
+    let items: Vec<ReturnItem> = []
+    while true {
+        let e = p.parse_expr()?
+        let alias = if p.eat_kw("AS") {
+            p.expect_ident()?
+        } else {
+            expr_default_alias(e)
+        }
+        items.push(ReturnItem { expr: e, alias: alias })
+        if p.peek().kind == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    items
+}
+
+priv fn Parser.parse_order_skip_limit(mut p: Parser) -> (Vec<OrderItem>, Option<Expr>, Option<Expr>) fails { NeoError } {
+    let order_by: Vec<OrderItem> = []
+    if p.is_kw("ORDER") && p.is_kw_at(1, "BY") {
+        let _ = p.advance()
+        let _ = p.advance()
+        while true {
+            let e = p.parse_expr()?
+            let desc = false
+            if p.eat_kw("DESC") || p.eat_kw("DESCENDING") {
+                desc = true
+            } else {
+                let _ = p.eat_kw("ASC") || p.eat_kw("ASCENDING")
+            }
+            order_by.push(OrderItem { expr: e, desc: desc })
+            if p.peek().kind == .Comma {
+                let _ = p.advance()
+            } else {
+                break
+            }
+        }
+    }
+    let skip: Option<Expr> = if p.eat_kw("SKIP") { .Some(p.parse_expr()?) } else { .None }
+    let limit: Option<Expr> = if p.eat_kw("LIMIT") { .Some(p.parse_expr()?) } else { .None }
+    (order_by, skip, limit)
+}
+
+priv fn Parser.parse_set_actions(mut p: Parser) -> Vec<SetAction> fails { NeoError } {
+    let actions: Vec<SetAction> = []
+    while true {
+        let var_name = p.expect_ident()?
+        if p.peek().kind == .Dot {
+            let _ = p.advance()
+            let key = p.expect_ident()?
+            if p.advance().kind != .Eq {
+                fail NeoError.syntax("Expected '=' in SET $var_name.$key")
+            }
+            let val = p.parse_expr()?
+            actions.push(.SetProp { var_name: var_name, key: key, value: val })
+        } else if p.peek().kind == .Colon {
+            while p.peek().kind == .Colon {
+                let _ = p.advance()
+                let lbl = p.expect_ident()?
+                actions.push(.SetLabel { var_name: var_name.clone(), label: lbl })
+            }
+        } else {
+            fail NeoError.syntax("Expected '.' or ':' after variable '$var_name' in SET")
+        }
+        if p.peek().kind == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    actions
+}
+
+priv fn Parser.parse_remove_actions(mut p: Parser) -> Vec<RemoveAction> fails { NeoError } {
+    let actions: Vec<RemoveAction> = []
+    while true {
+        let var_name = p.expect_ident()?
+        if p.peek().kind == .Dot {
+            let _ = p.advance()
+            let key = p.expect_ident()?
+            actions.push(.RemoveProp { var_name: var_name, key: key })
+        } else if p.peek().kind == .Colon {
+            while p.peek().kind == .Colon {
+                let _ = p.advance()
+                let lbl = p.expect_ident()?
+                actions.push(.RemoveLabel { var_name: var_name.clone(), label: lbl })
+            }
+        } else {
+            fail NeoError.syntax("Expected '.' or ':' in REMOVE")
+        }
+        if p.peek().kind == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    actions
+}
+
+priv fn Parser.parse_ddl(mut p: Parser) -> Statement fails { NeoError } {
+    if p.eat_kw("CREATE") {
+        if p.eat_kw("INDEX") {
+            let name = if !p.is_kw("IF") && !p.is_kw("FOR") { p.expect_ident()? } else { "" }
+            let if_ne = false
+            if p.is_kw("IF") && p.is_kw_at(1, "NOT") && p.is_kw_at(2, "EXISTS") {
+                let _ = p.advance(); let _ = p.advance(); let _ = p.advance()
+                if_ne = true
+            }
+            p.expect_kw("FOR")?
+            let np = p.parse_node_pattern()?
+            if np.labels.is_empty() {
+                fail NeoError.syntax("CREATE INDEX requires a node label")
+            }
+            p.expect_kw("ON")?
+            if p.advance().kind != .LParen { fail NeoError.syntax("Expected '(' after ON") }
+            let _ = p.expect_ident()?
+            if p.advance().kind != .Dot { fail NeoError.syntax("Expected '.' in ON (n.prop)") }
+            let prop_key = p.expect_ident()?
+            if p.advance().kind != .RParen { fail NeoError.syntax("Expected ')' after ON (n.prop)") }
+            let idx_name = if name.is_empty() { "idx_${np.labels[0]}_$prop_key" } else { name }
+            return .CreateIndex { def: IndexDef { name: idx_name, label: np.labels[0].clone(), property_key: prop_key }, if_not_exists: if_ne }
+        }
+        if p.eat_kw("CONSTRAINT") {
+            let name = if !p.is_kw("IF") && !p.is_kw("FOR") { p.expect_ident()? } else { "" }
+            let if_ne = false
+            if p.is_kw("IF") && p.is_kw_at(1, "NOT") && p.is_kw_at(2, "EXISTS") {
+                let _ = p.advance(); let _ = p.advance(); let _ = p.advance()
+                if_ne = true
+            }
+            p.expect_kw("FOR")?
+            let np = p.parse_node_pattern()?
+            if np.labels.is_empty() {
+                fail NeoError.syntax("CREATE CONSTRAINT requires a node label")
+            }
+            p.expect_kw("REQUIRE")?
+            let _ = p.expect_ident()?
+            if p.advance().kind != .Dot { fail NeoError.syntax("Expected '.' in REQUIRE n.prop") }
+            let prop_key = p.expect_ident()?
+            p.expect_kw("IS")?
+            let kind: ConstraintKind = if p.eat_kw("UNIQUE") {
+                .NodePropertyUniqueness
+            } else {
+                p.expect_kw("NOT")?
+                p.expect_kw("NULL")?
+                .NodePropertyExistence
+            }
+            let con_name = if name.is_empty() { "con_${np.labels[0]}_$prop_key" } else { name }
+            return .CreateConstraint {
+                def: ConstraintDef { name: con_name, kind: kind, entity_token: np.labels[0].clone(), property_key: prop_key },
+                if_not_exists: if_ne,
+            }
+        }
+        fail NeoError.syntax("Expected INDEX or CONSTRAINT after CREATE")
+    }
+    if p.eat_kw("DROP") {
+        let is_idx = p.eat_kw("INDEX")
+        if !is_idx {
+            p.expect_kw("CONSTRAINT")?
+        }
+        let name = p.expect_ident()?
+        let if_ex = false
+        if p.is_kw("IF") && p.is_kw_at(1, "EXISTS") {
+            let _ = p.advance(); let _ = p.advance()
+            if_ex = true
+        }
+        if is_idx {
+            return .DropIndex { name: name, if_exists: if_ex }
+        }
+        return .DropConstraint { name: name, if_exists: if_ex }
+    }
+    fail NeoError.syntax("Unsupported DDL statement")
+}
+
+priv fn Parser.parse_clauses(mut p: Parser) -> Vec<Clause> fails { NeoError } {
+    let clauses: Vec<Clause> = []
+    while p.peek().kind != .Eof && p.peek().kind != .Semicolon && !p.is_kw("UNION") {
+        if p.eat_kw("OPTIONAL") {
+            p.expect_kw("MATCH")?
+            let pats = p.parse_pattern_list()?
+            let wh: Option<Expr> = if p.eat_kw("WHERE") { .Some(p.parse_expr()?) } else { .None }
+            clauses.push(.Match { optional: true, patterns: pats, where_expr: wh })
+        } else if p.eat_kw("MATCH") {
+            let pats = p.parse_pattern_list()?
+            let wh: Option<Expr> = if p.eat_kw("WHERE") { .Some(p.parse_expr()?) } else { .None }
+            clauses.push(.Match { optional: false, patterns: pats, where_expr: wh })
+        } else if p.eat_kw("CREATE") {
+            let pats = p.parse_pattern_list()?
+            clauses.push(.Create { patterns: pats })
+        } else if p.eat_kw("MERGE") {
+            let pat = p.parse_path_pattern()?
+            let on_create: Vec<SetAction> = []
+            let on_match: Vec<SetAction> = []
+            while p.eat_kw("ON") {
+                if p.eat_kw("CREATE") {
+                    p.expect_kw("SET")?
+                    let acts = p.parse_set_actions()?
+                    for a in move acts { on_create.push(move a) }
+                } else if p.eat_kw("MATCH") {
+                    p.expect_kw("SET")?
+                    let acts = p.parse_set_actions()?
+                    for a in move acts { on_match.push(move a) }
+                } else {
+                    fail NeoError.syntax("Expected CREATE or MATCH after ON in MERGE")
+                }
+            }
+            clauses.push(.Merge { pattern: pat, on_create: on_create, on_match: on_match })
+        } else if p.eat_kw("SET") {
+            let acts = p.parse_set_actions()?
+            clauses.push(.Set { actions: acts })
+        } else if p.eat_kw("REMOVE") {
+            let acts = p.parse_remove_actions()?
+            clauses.push(.Remove { actions: acts })
+        } else if p.eat_kw("DETACH") {
+            p.expect_kw("DELETE")?
+            let exprs: Vec<Expr> = []
+            while true {
+                exprs.push(p.parse_expr()?)
+                if p.peek().kind == .Comma { let _ = p.advance() } else { break }
+            }
+            clauses.push(.Delete { detach: true, exprs: exprs })
+        } else if p.eat_kw("DELETE") {
+            let exprs: Vec<Expr> = []
+            while true {
+                exprs.push(p.parse_expr()?)
+                if p.peek().kind == .Comma { let _ = p.advance() } else { break }
+            }
+            clauses.push(.Delete { detach: false, exprs: exprs })
+        } else if p.eat_kw("UNWIND") {
+            let e = p.parse_expr()?
+            p.expect_kw("AS")?
+            let alias = p.expect_ident()?
+            clauses.push(.Unwind { expr: e, alias: alias })
+        } else if p.eat_kw("WITH") {
+            let distinct = p.eat_kw("DISTINCT")
+            let items = p.parse_return_items()?
+            let osl = p.parse_order_skip_limit()?
+            let wh: Option<Expr> = if p.eat_kw("WHERE") { .Some(p.parse_expr()?) } else { .None }
+            clauses.push(.With { distinct: distinct, items: items, where_expr: wh, order_by: osl.0, skip: osl.1, limit: osl.2 })
+        } else if p.eat_kw("RETURN") {
+            let distinct = p.eat_kw("DISTINCT")
+            let items = p.parse_return_items()?
+            let osl = p.parse_order_skip_limit()?
+            clauses.push(.Return { distinct: distinct, items: items, order_by: osl.0, skip: osl.1, limit: osl.2 })
+        } else {
+            let t = p.peek()
+            fail NeoError.syntax("Unexpected token starting clause at offset ${t.pos}")
+        }
+    }
+    clauses
+}
+
+pub fn parse_cypher(input: str) -> Statement fails { NeoError } {
+    let tokens = lex_cypher(input)?
+    let p = Parser { tokens: tokens, pos: 0 }
+    if p.peek().kind == .Eof {
+        fail NeoError.syntax("Empty Cypher statement")
+    }
+    let explain = p.eat_kw("EXPLAIN")
+    if (p.is_kw("CREATE") && (p.is_kw_at(1, "INDEX") || p.is_kw_at(1, "CONSTRAINT"))) || p.is_kw("DROP") {
+        let ddl = p.parse_ddl()?
+        if p.peek().kind == .Semicolon { let _ = p.advance() }
+        if p.peek().kind != .Eof {
+            fail NeoError.syntax("Trailing tokens after DDL statement")
+        }
+        return ddl
+    }
+    let parts: Vec<Vec<Clause>> = []
+    parts.push(p.parse_clauses()?)
+    let union_all = false
+    while p.eat_kw("UNION") {
+        if p.eat_kw("ALL") {
+            union_all = true
+        }
+        parts.push(p.parse_clauses()?)
+    }
+    if p.peek().kind == .Semicolon {
+        let _ = p.advance()
+    }
+    if p.peek().kind != .Eof {
+        let t = p.peek()
+        fail NeoError.syntax("Unexpected trailing token at offset ${t.pos}")
+    }
+    .Query { explain: explain, parts: parts, union_all: union_all }
+}

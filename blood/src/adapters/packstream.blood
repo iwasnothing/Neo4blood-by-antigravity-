@@ -1,0 +1,439 @@
+namespace neo4blood.adapters
+
+@derive(Eq, Show)
+pub struct PackMapEntry {
+    pub key: str,
+    pub value: PackValue,
+}
+
+@derive(Eq, Show)
+pub enum PackValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(str),
+    Bytes(Vec<u8>),
+    List(Vec<PackValue>),
+    Map(Vec<PackMapEntry>),
+    Struct { tag: u8, fields: Vec<PackValue> },
+}
+
+pub fn pack_map_get(entries: Vec<PackMapEntry>, key: str) -> Option<PackValue> {
+    for e in entries {
+        if e.key == key {
+            return .Some(e.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn pack_write_into(v: PackValue, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_byte(0xC0)
+        .Bool(false) => out.push_byte(0xC2)
+        .Bool(true) => out.push_byte(0xC3)
+        .Int(n) => {
+            if n >= -16 && n <= 127 {
+                out.push_byte((n & 0xFF).to_u8())
+            } else if n >= -128 && n <= 127 {
+                out.push_byte(0xC8)
+                out.push_byte((n & 0xFF).to_u8())
+            } else if n >= -32768 && n <= 32767 {
+                out.push_byte(0xC9)
+                out.push_u16_be((n & 0xFFFF).to_u16())
+            } else if n >= -2147483648 && n <= 2147483647 {
+                out.push_byte(0xCA)
+                out.push_u32_be((n & 0xFFFF_FFFF).to_u32())
+            } else {
+                out.push_byte(0xCB)
+                out.push_u64_be(n.to_u64())
+            }
+        }
+        .Float(f) => {
+            out.push_byte(0xC1)
+            out.push_u64_be(f.to_bits())
+        }
+        .Bytes(bs) => {
+            let n = bs.len()
+            if n < 256 {
+                out.push_byte(0xCC)
+                out.push_byte(n.to_u8())
+            } else if n < 65536 {
+                out.push_byte(0xCD)
+                out.push_u16_be(n.to_u16())
+            } else {
+                out.push_byte(0xCE)
+                out.push_u32_be(n.to_u32())
+            }
+            out.push_bytes(bs.view_of())
+        }
+        .Str(s) => {
+            let n = s.len()
+            if n < 16 {
+                out.push_byte((0x80 | n.to_u8()))
+            } else if n < 256 {
+                out.push_byte(0xD0)
+                out.push_byte(n.to_u8())
+            } else if n < 65536 {
+                out.push_byte(0xD1)
+                out.push_u16_be(n.to_u16())
+            } else {
+                out.push_byte(0xD2)
+                out.push_u32_be(n.to_u32())
+            }
+            out.push_str(s)
+        }
+        .List(xs) => {
+            let n = xs.len()
+            if n < 16 {
+                out.push_byte((0x90 | n.to_u8()))
+            } else if n < 256 {
+                out.push_byte(0xD4)
+                out.push_byte(n.to_u8())
+            } else if n < 65536 {
+                out.push_byte(0xD5)
+                out.push_u16_be(n.to_u16())
+            } else {
+                out.push_byte(0xD6)
+                out.push_u32_be(n.to_u32())
+            }
+            for x in xs { pack_write_into(x, mut out) }
+        }
+        .Map(ps) => {
+            let n = ps.len()
+            if n < 16 {
+                out.push_byte((0xA0 | n.to_u8()))
+            } else if n < 256 {
+                out.push_byte(0xD8)
+                out.push_byte(n.to_u8())
+            } else if n < 65536 {
+                out.push_byte(0xD9)
+                out.push_u16_be(n.to_u16())
+            } else {
+                out.push_byte(0xDA)
+                out.push_u32_be(n.to_u32())
+            }
+            for p in ps {
+                pack_write_into(.Str(p.key.clone()), mut out)
+                pack_write_into(p.value, mut out)
+            }
+        }
+        .Struct { tag, fields } => {
+            let n = fields.len()
+            if n < 16 {
+                out.push_byte((0xB0 | n.to_u8()))
+            } else if n < 256 {
+                out.push_byte(0xDC)
+                out.push_byte(n.to_u8())
+            } else {
+                out.push_byte(0xDD)
+                out.push_u16_be(n.to_u16())
+            }
+            out.push_byte(tag)
+            for f in fields { pack_write_into(f, mut out) }
+        }
+    }
+}
+
+pub fn pack_encode(v: PackValue) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    pack_write_into(v, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct PackCursor {
+    data: Vec<u8>,
+    pos: u64,
+}
+
+priv fn PackCursor.rem(c: PackCursor) -> u64 {
+    if c.pos <= c.data.len() { c.data.len() - c.pos } else { 0 }
+}
+
+priv fn PackCursor.u8(mut c: PackCursor) -> u8 fails { neo4blood.core.NeoError } {
+    if c.rem() < 1 { fail neo4blood.core.NeoError.bolt("Unexpected EOF in PackStream") }
+    let v = c.data[c.pos]
+    c.pos += 1
+    v
+}
+
+priv fn PackCursor.u16_be(mut c: PackCursor) -> u16 fails { neo4blood.core.NeoError } {
+    let a = c.u8()?.to_u16()
+    let b = c.u8()?.to_u16()
+    (a << 8) | b
+}
+
+priv fn PackCursor.u32_be(mut c: PackCursor) -> u32 fails { neo4blood.core.NeoError } {
+    let a = c.u8()?.to_u32()
+    let b = c.u8()?.to_u32()
+    let d = c.u8()?.to_u32()
+    let e = c.u8()?.to_u32()
+    (a << 24) | (b << 16) | (d << 8) | e
+}
+
+priv fn PackCursor.u64_be(mut c: PackCursor) -> u64 fails { neo4blood.core.NeoError } {
+    let hi = c.u32_be()?.to_u64()
+    let lo = c.u32_be()?.to_u64()
+    (hi << 32) | lo
+}
+
+priv fn PackCursor.read_str(mut c: PackCursor, len: u64) -> str fails { neo4blood.core.NeoError } {
+    if c.rem() < len { fail neo4blood.core.NeoError.bolt("Truncated PackStream string") }
+    let sl = c.data.slice(c.pos, c.pos + len)
+    c.pos += len
+    std.text.from_utf8(sl) catch { _ => fail neo4blood.core.NeoError.bolt("Invalid UTF-8 in PackStream string") }
+}
+
+priv fn PackCursor.read_list(mut c: PackCursor, len: u64) -> PackValue fails { neo4blood.core.NeoError } {
+    let xs: Vec<PackValue> = []
+    for _ in 0..len {
+        xs.push(c.read_val()?)
+    }
+    .List(xs)
+}
+
+priv fn PackCursor.read_map(mut c: PackCursor, len: u64) -> PackValue fails { neo4blood.core.NeoError } {
+    let ps: Vec<PackMapEntry> = []
+    for _ in 0..len {
+        let kv = c.read_val()?
+        let .Str(k) = kv else { fail neo4blood.core.NeoError.bolt("PackStream map key must be string") }
+        let val = c.read_val()?
+        ps.push(PackMapEntry { key: k, value: move val })
+    }
+    .Map(ps)
+}
+
+priv fn PackCursor.read_struct(mut c: PackCursor, len: u64) -> PackValue fails { neo4blood.core.NeoError } {
+    let tag = c.u8()?
+    let fields: Vec<PackValue> = []
+    for _ in 0..len {
+        fields.push(c.read_val()?)
+    }
+    .Struct { tag: tag, fields: fields }
+}
+
+priv fn PackCursor.read_val(mut c: PackCursor) -> PackValue fails { neo4blood.core.NeoError } {
+    let m = c.u8()?
+    // Tiny int: 0x00..0x7F (0..127) and 0xF0..0xFF (-16..-1)
+    if m <= 0x7F {
+        return .Int(m.to_i64())
+    }
+    if m >= 0xF0 {
+        let signed = m.to_i64() - 256
+        return .Int(signed)
+    }
+    let hi = m & 0xF0
+    let lo = (m & 0x0F).to_u64()
+    if hi == 0x80 { return .Str(c.read_str(lo)?) }
+    if hi == 0x90 { return c.read_list(lo)? }
+    if hi == 0xA0 { return c.read_map(lo)? }
+    if hi == 0xB0 { return c.read_struct(lo)? }
+    if m == 0xC0 { return .Null }
+    if m == 0xC1 {
+        let bits = c.u64_be()?
+        return .Float(std.f64.from_bits(bits))
+    }
+    if m == 0xC2 { return .Bool(false) }
+    if m == 0xC3 { return .Bool(true) }
+    if m == 0xC8 {
+        let raw = c.u8()?
+        let signed = if raw >= 128 { raw.to_i64() - 256 } else { raw.to_i64() }
+        return .Int(signed)
+    }
+    if m == 0xC9 {
+        let raw = c.u16_be()?
+        let signed = if raw >= 32768 { raw.to_i64() - 65536 } else { raw.to_i64() }
+        return .Int(signed)
+    }
+    if m == 0xCA {
+        let raw = c.u32_be()?
+        let signed = if raw >= 2147483648 { raw.to_i64() - 4294967296 } else { raw.to_i64() }
+        return .Int(signed)
+    }
+    if m == 0xCB {
+        let raw = c.u64_be()?
+        return .Int(raw.to_i64())
+    }
+    if m == 0xCC || m == 0xCD || m == 0xCE {
+        let len: u64 = if m == 0xCC { c.u8()?.to_u64() } else if m == 0xCD { c.u16_be()?.to_u64() } else { c.u32_be()?.to_u64() }
+        if c.rem() < len { fail neo4blood.core.NeoError.bolt("Truncated PackStream bytes") }
+        let bs = c.data.slice(c.pos, c.pos + len)
+        c.pos += len
+        return .Bytes(bs)
+    }
+    if m == 0xD0 { return .Str(c.read_str(c.u8()?.to_u64())?) }
+    if m == 0xD1 { return .Str(c.read_str(c.u16_be()?.to_u64())?) }
+    if m == 0xD2 { return .Str(c.read_str(c.u32_be()?.to_u64())?) }
+    if m == 0xD4 { return c.read_list(c.u8()?.to_u64())? }
+    if m == 0xD5 { return c.read_list(c.u16_be()?.to_u64())? }
+    if m == 0xD6 { return c.read_list(c.u32_be()?.to_u64())? }
+    if m == 0xD8 { return c.read_map(c.u8()?.to_u64())? }
+    if m == 0xD9 { return c.read_map(c.u16_be()?.to_u64())? }
+    if m == 0xDA { return c.read_map(c.u32_be()?.to_u64())? }
+    if m == 0xDC { return c.read_struct(c.u8()?.to_u64())? }
+    if m == 0xDD { return c.read_struct(c.u16_be()?.to_u64())? }
+    fail neo4blood.core.NeoError.bolt("Unknown PackStream marker byte: $m")
+}
+
+pub fn pack_decode(bytes: Vec<u8>) -> PackValue fails { neo4blood.core.NeoError } {
+    let c = PackCursor { data: bytes.clone(), pos: 0 }
+    c.read_val()?
+}
+
+pub fn cypher_to_pack(v: neo4blood.core.CypherValue) -> PackValue {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Float(f) => .Float(f)
+        .Str(s) => .Str(s.clone())
+        .Bytes(bs) => .Bytes(bs.clone())
+        .List(xs) => {
+            let out: Vec<PackValue> = []
+            for x in xs { out.push(cypher_to_pack(x)) }
+            .List(out)
+        }
+        .Map(ps) => {
+            let out: Vec<PackMapEntry> = []
+            for p in ps { out.push(PackMapEntry { key: p.key.clone(), value: cypher_to_pack(p.value) }) }
+            .Map(out)
+        }
+        .Node(n) => {
+            let lbls: Vec<PackValue> = []
+            for l in n.labels { lbls.push(.Str(l.clone())) }
+            let ps: Vec<PackMapEntry> = []
+            for p in n.props { ps.push(PackMapEntry { key: p.key.clone(), value: cypher_to_pack(p.value) }) }
+            // Bolt v5 Node struct: tag 'N' (0x4E), fields: [id, labels, props, element_id]
+            .Struct { tag: 0x4E, fields: [.Int(n.id), .List(lbls), .Map(ps), .Str(n.element_id.clone())] }
+        }
+        .Rel(r) => {
+            let ps: Vec<PackMapEntry> = []
+            for p in r.props { ps.push(PackMapEntry { key: p.key.clone(), value: cypher_to_pack(p.value) }) }
+            // Bolt v5 Relationship struct: tag 'R' (0x52)
+            .Struct {
+                tag: 0x52,
+                fields: [
+                    .Int(r.id),
+                    .Int(r.start_id),
+                    .Int(r.end_id),
+                    .Str(r.rel_type.clone()),
+                    .Map(ps),
+                    .Str(r.element_id.clone()),
+                    .Str(r.start_element_id.clone()),
+                    .Str(r.end_element_id.clone()),
+                ],
+            }
+        }
+        .Path(p) => {
+            let ns: Vec<PackValue> = []
+            for n in p.nodes { ns.push(cypher_to_pack(.Node(n.clone()))) }
+            let rs: Vec<PackValue> = []
+            for r in p.rels {
+                let ps: Vec<PackMapEntry> = []
+                for pr in r.props { ps.push(PackMapEntry { key: pr.key.clone(), value: cypher_to_pack(pr.value) }) }
+                rs.push(.Struct { tag: 0x72, fields: [.Int(r.id), .Str(r.rel_type.clone()), .Map(ps), .Str(r.element_id.clone())] })
+            }
+            let idxs: Vec<PackValue> = []
+            for i in 0..p.rels.len() {
+                idxs.push(.Int((i + 1).to_i64()))
+                idxs.push(.Int((i + 1).to_i64()))
+            }
+            .Struct { tag: 0x50, fields: [.List(ns), .List(rs), .List(idxs)] }
+        }
+    }
+}
+
+pub fn pack_to_cypher(v: PackValue) -> neo4blood.core.CypherValue {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Int(n)
+        .Float(f) => .Float(f)
+        .Str(s) => .Str(s.clone())
+        .Bytes(bs) => .Bytes(bs.clone())
+        .List(xs) => {
+            let out: Vec<neo4blood.core.CypherValue> = []
+            for x in xs { out.push(pack_to_cypher(x)) }
+            .List(out)
+        }
+        .Map(ps) => {
+            let out: Vec<neo4blood.core.PropEntry> = []
+            for p in ps { out.push(neo4blood.core.PropEntry { key: p.key.clone(), value: pack_to_cypher(p.value) }) }
+            .Map(out)
+        }
+        .Struct { .. } => .Null
+    }
+}
+
+// Bolt chunk framing: [u16 BE len][payload] ... [0x00, 0x00]
+pub fn bolt_frame_message(msg: PackValue) -> Vec<u8> {
+    let raw = pack_encode(msg)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    let pos: u64 = 0
+    let max_chunk: u64 = 16384
+    while pos < raw.len() {
+        let rem = raw.len() - pos
+        let take = if rem > max_chunk { max_chunk } else { rem }
+        out.push_u16_be(take.to_u16())
+        let sl = raw.slice(pos, pos + take)
+        out.push_bytes(sl.view_of())
+        pos += take
+    }
+    out.push_u16_be(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Extract one complete chunked message from buffer, returning (Option<PackValue>, bytes_consumed)
+pub fn bolt_try_unframe(buf: Vec<u8>) -> (Option<PackValue>, u64) fails { neo4blood.core.NeoError } {
+    let pos: u64 = 0
+    let payload = std.bytes.Bytes.new()
+    while true {
+        if pos + 2 > buf.len() {
+            return (.None, 0)
+        }
+        let clen = ((buf[pos].to_u16() << 8) | buf[pos + 1].to_u16()).to_u64()
+        pos += 2
+        if clen == 0 {
+            if payload.is_empty() {
+                // NOOP keepalive chunk
+                return (.None, pos)
+            }
+            let raw = std.bytes.Bytes.into_vec(move payload)
+            let val = pack_decode(raw)?
+            return (.Some(val), pos)
+        }
+        if pos + clen > buf.len() {
+            return (.None, 0)
+        }
+        let sl = buf.slice(pos, pos + clen)
+        payload.push_bytes(sl.view_of())
+        pos += clen
+    }
+    (.None, 0)
+}
+
+// Bolt handshake: 4-byte magic 60 60 B0 17 + four 4-byte proposals [0x00, range, minor, major]
+pub fn bolt_negotiate_handshake(handshake: Vec<u8>) -> (Vec<u8>, u8, u8) fails { neo4blood.core.NeoError } {
+    if handshake.len() < 20 {
+        fail neo4blood.core.NeoError.bolt("Incomplete Bolt handshake (expected 20 bytes)")
+    }
+    if handshake[0] != 0x60 || handshake[1] != 0x60 || handshake[2] != 0xB0 || handshake[3] != 0x17 {
+        fail neo4blood.core.NeoError.bolt("Invalid Bolt magic preamble")
+    }
+    // Check client proposals in priority order; support Bolt 5.0..5.4
+    for slot in 0..4 {
+        let base: u64 = 4 + (slot * 4)
+        let range = handshake[base + 1]
+        let minor = handshake[base + 2]
+        let major = handshake[base + 3]
+        if major == 5 {
+            let min_minor = if minor >= range { minor - range } else { 0 }
+            let chosen_minor = if minor <= 4 { minor } else if min_minor <= 4 { 4 } else { 255 }
+            if chosen_minor <= 4 {
+                return ([0, 0, chosen_minor, 5], 5, chosen_minor)
+            }
+        }
+    }
+    ([0, 0, 0, 0], 0, 0)
+}

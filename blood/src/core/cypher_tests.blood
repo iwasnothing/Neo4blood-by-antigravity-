@@ -1,0 +1,99 @@
+namespace neo4blood.core
+
+test "TC-GRP-001 index-free adjacency CRUD and DELETE vs DETACH DELETE" {
+    let g = GraphStore.new()
+    let ops: Vec<WalOp> = []
+    let a = g.create_node(["Person"], [PropEntry { key: "name", value: .Str("Alice") }], mut ops)?
+    let b = g.create_node(["Person"], [PropEntry { key: "name", value: .Str("Bob") }], mut ops)?
+    let _ = g.create_rel(a, b, "KNOWS", [PropEntry { key: "since", value: .Int(2020) }], mut ops)?
+    assert g.live_node_count() == 2
+    assert g.live_rel_count() == 1
+    // DELETE without DETACH must fail when incident relationships exist
+    let del_fail = try g.delete_node(a, false, mut ops)
+    assert del_fail.is_err()
+    // DETACH DELETE succeeds and removes incident relationship too
+    let removed_rels = g.delete_node(a, true, mut ops)?
+    assert removed_rels == 1
+    assert g.live_node_count() == 1
+    assert g.live_rel_count() == 0
+}
+
+test "TC-CYP-001 Movies fixture CRUD, MATCH, WHERE, and aggregation" {
+    let g = GraphStore.new()
+    let r1 = execute_cypher(mut g, "CREATE (keanu:Person {name: 'Keanu Reeves', born: 1964})-[:ACTED_IN {roles: ['Neo']}]->(matrix:Movie {title: 'The Matrix', released: 1999}) RETURN keanu.name AS actor, matrix.title AS movie", [])?
+    assert r1.fields == ["actor", "movie"]
+    assert r1.rows.len() == 1
+    assert r1.rows[0] == [.Str("Keanu Reeves"), .Str("The Matrix")]
+    assert r1.counters.nodes_created == 2
+    assert r1.counters.relationships_created == 1
+
+    let r2 = execute_cypher(mut g, "MATCH (p:Person)-[r:ACTED_IN]->(m:Movie) WHERE m.released >= 1999 RETURN p.name AS name, type(r) AS rel, m.title AS title", [])?
+    assert r2.rows == [[.Str("Keanu Reeves"), .Str("ACTED_IN"), .Str("The Matrix")]]
+
+    let r3 = execute_cypher(mut g, "MATCH (p:Person) RETURN count(p) AS total", [])?
+    assert r3.rows == [[.Int(1)]]
+}
+
+test "TC-CYP-002 MERGE idempotency, ON CREATE SET, ON MATCH SET, and parameters" {
+    let g = GraphStore.new()
+    let params: Vec<PropEntry> = [PropEntry { key: "name", value: .Str("Trinity") }]
+    let r1 = execute_cypher(mut g, "MERGE (p:Person {name: $$name}) ON CREATE SET p.visits = 1 ON MATCH SET p.visits = p.visits + 1 RETURN p.visits AS v", params)?
+    assert r1.rows == [[.Int(1)]]
+    let r2 = execute_cypher(mut g, "MERGE (p:Person {name: $$name}) ON CREATE SET p.visits = 1 ON MATCH SET p.visits = p.visits + 1 RETURN p.visits AS v", params)?
+    assert r2.rows == [[.Int(2)]]
+    assert g.live_node_count() == 1
+}
+
+test "TC-CYP-003 uniqueness constraint enforcement and rollback" {
+    let g = GraphStore.new()
+    let _ = execute_cypher(mut g, "CREATE CONSTRAINT uniq_person IF NOT EXISTS FOR (p:Person) REQUIRE p.name IS UNIQUE", [])?
+    let _ = execute_cypher(mut g, "CREATE (:Person {name: 'Neo'})", [])?
+    let dup = try execute_cypher(mut g, "CREATE (:Person {name: 'Neo'})", [])
+    assert dup.is_err()
+}
+
+test "TC-CYP-004 OPTIONAL MATCH, UNWIND, ORDER BY, SKIP, LIMIT, and aggregations" {
+    let g = GraphStore.new()
+    let _ = execute_cypher(mut g, "UNWIND [10, 20, 30] AS x CREATE (:Item {val: x})", [])?
+    let r = execute_cypher(mut g, "MATCH (i:Item) RETURN i.val AS v ORDER BY v DESC SKIP 1 LIMIT 1", [])?
+    assert r.rows == [[.Int(20)]]
+
+    let agg = execute_cypher(mut g, "MATCH (i:Item) RETURN count(i) AS c, sum(i.val) AS s, min(i.val) AS mn, max(i.val) AS mx", [])?
+    assert agg.rows == [[.Int(3), .Int(60), .Int(10), .Int(30)]]
+
+    let opt = execute_cypher(mut g, "MATCH (i:Item {val: 10}) OPTIONAL MATCH (i)-[:MISSING]->(other) RETURN i.val AS v, other AS o", [])?
+    assert opt.rows == [[.Int(10), .Null]]
+}
+
+test "TC-CYP-005 variable length paths and shortestPath BFS" {
+    let g = GraphStore.new()
+    let _ = execute_cypher(mut g, "CREATE (a:City {name: 'A'})-[:ROAD]->(b:City {name: 'B'})-[:ROAD]->(c:City {name: 'C'})-[:ROAD]->(d:City {name: 'D'})", [])?
+    let r = execute_cypher(mut g, "MATCH (a:City {name: 'A'})-[:ROAD*1..2]->(x:City) RETURN x.name AS name ORDER BY name", [])?
+    assert r.rows == [[.Str("B")], [.Str("C")]]
+
+    let sp = execute_cypher(mut g, "MATCH p = shortestPath((a:City {name: 'A'})-[:ROAD*..5]->(d:City {name: 'D'})) RETURN length(p) AS hops", [])?
+    assert sp.rows == [[.Int(3)]]
+}
+
+test "TC-EXP-001 explorer graph projection, neighbor expand, and schema summary" {
+    let g = GraphStore.new()
+    for stmt in sample_movies_statements() {
+        let _ = execute_cypher(mut g, stmt, [])?
+    }
+    assert g.live_node_count() == 15
+    assert g.live_rel_count() == 20
+
+    let res = execute_cypher(mut g, "MATCH (p:Person)-[r:ACTED_IN]->(m:Movie) RETURN p, r, m", [])?
+    let eg = extract_explorer_graph(g, res, true)
+    assert eg.nodes.len() > 0
+    assert eg.rels.len() >= 10
+
+    let exp = expand_node_graph(g, eg.nodes[0].id, 50)
+    assert exp.nodes.len() >= 2
+    assert exp.rels.len() >= 1
+
+    let schema_json = build_schema_summary_json(g, "neo4j")
+    assert schema_json.contains("\"Person\"")
+    assert schema_json.contains("\"Movie\"")
+    assert schema_json.contains("\"ACTED_IN\"")
+}

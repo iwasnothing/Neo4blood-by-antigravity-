@@ -1,0 +1,1484 @@
+namespace neo4blood.core
+
+@derive(Eq, Show)
+pub struct QueryResult {
+    pub fields: Vec<str>,
+    pub rows: Vec<Vec<CypherValue>>,
+    pub counters: QueryCounters,
+    pub plan_summary: str,
+    pub wal_ops: Vec<WalOp>,
+}
+
+priv struct BindingRow {
+    entries: Vec<PropEntry>,
+}
+
+priv fn BindingRow.empty() -> BindingRow {
+    BindingRow { entries: [] }
+}
+
+priv fn BindingRow.get(r: BindingRow, key: str) -> CypherValue {
+    map_lookup(r.entries, key) ?? .Null
+}
+
+priv fn BindingRow.has(r: BindingRow, key: str) -> bool {
+    map_lookup(r.entries, key) is .Some(_)
+}
+
+priv fn BindingRow.set(mut r: BindingRow, key: str, move val: CypherValue) {
+    for i in 0..r.entries.len() {
+        if r.entries[i].key == key {
+            r.entries[i] = PropEntry { key: key.clone(), value: move val }
+            return
+        }
+    }
+    r.entries.push(PropEntry { key: key.clone(), value: move val })
+}
+
+priv fn to_equality(v: CypherValue) -> Equality {
+    match v {
+        .Bool(true) => .True
+        .Bool(false) => .False
+        .Null => .Undefined
+        _ => .True
+    }
+}
+
+priv fn from_equality(eq: Equality) -> CypherValue {
+    match eq {
+        .True => .Bool(true)
+        .False => .Bool(false)
+        .Undefined => .Null
+    }
+}
+
+priv fn eval_expr(store: GraphStore, row: BindingRow, params: Vec<PropEntry>, expr: Expr) -> CypherValue fails { NeoError } {
+    match expr {
+        .LitNull => .Null
+        .LitBool(b) => .Bool(b)
+        .LitInt(n) => .Int(n)
+        .LitFloat(f) => .Float(f)
+        .LitStr(s) => .Str(s.clone())
+        .Param(name) => map_lookup(params, name) ?? .Null
+        .Var(name) => row.get(name)
+        .Star => .Int(1)
+        .ListLit(items) => {
+            let out: Vec<CypherValue> = []
+            for item in items {
+                out.push(eval_expr(store, row, params, item)?)
+            }
+            .List(out)
+        }
+        .MapLit(entries) => {
+            let out: Vec<PropEntry> = []
+            for e in entries {
+                let v = eval_expr(store, row, params, e.value)?
+                out.push(PropEntry { key: e.key.clone(), value: move v })
+            }
+            .Map(out)
+        }
+        .Prop { target, key } => {
+            let tv = eval_expr(store, row, params, target.get())?
+            match tv {
+                .Null => .Null
+                .Map(ps) => map_lookup(ps, key) ?? .Null
+                .Node(n) => {
+                    if store.node_to_value(n.id) is .Some(fresh) {
+                        map_lookup(fresh.props, key) ?? .Null
+                    } else {
+                        map_lookup(n.props, key) ?? .Null
+                    }
+                }
+                .Rel(r) => {
+                    if store.rel_to_value(r.id) is .Some(fresh) {
+                        map_lookup(fresh.props, key) ?? .Null
+                    } else {
+                        map_lookup(r.props, key) ?? .Null
+                    }
+                }
+                _ => .Null
+            }
+        }
+        .Index { target, index } => {
+            let tv = eval_expr(store, row, params, target.get())?
+            let iv = eval_expr(store, row, params, index.get())?
+            match (tv, iv) {
+                (.List(xs), .Int(idx)) => {
+                    let len = xs.len().to_i64()
+                    let actual = if idx < 0 { len + idx } else { idx }
+                    if actual >= 0 && actual < len {
+                        xs[actual.to_u64()].clone()
+                    } else {
+                        .Null
+                    }
+                }
+                (.Map(ps), .Str(k)) => map_lookup(ps, k) ?? .Null
+                _ => .Null
+            }
+        }
+        .HasLabel { target, label } => {
+            let tv = eval_expr(store, row, params, target.get())?
+            match tv {
+                .Node(n) => .Bool(store.has_label(n.id, label))
+                .Null => .Null
+                _ => .Bool(false)
+            }
+        }
+        .Unary { op, expr } => {
+            let v = eval_expr(store, row, params, expr.get())?
+            match op {
+                .IsNull => .Bool(v is .Null)
+                .IsNotNull => .Bool(!(v is .Null))
+                .Not => from_equality(not3(to_equality(v)))
+                .Neg => match v {
+                    .Int(n) => .Int(-n)
+                    .Float(f) => .Float(-f)
+                    .Null => .Null
+                    _ => fail NeoError.invalid_arg("Cannot negate non-numeric value")
+                }
+            }
+        }
+        .Binary { op, left, right } => {
+            let lv = eval_expr(store, row, params, left.get())?
+            let rv = eval_expr(store, row, params, right.get())?
+            match op {
+                .Or => from_equality(or3(to_equality(lv), to_equality(rv)))
+                .And => from_equality(and3(to_equality(lv), to_equality(rv)))
+                .Xor => from_equality(xor3(to_equality(lv), to_equality(rv)))
+                .Eq => from_equality(cypher_eq(lv, rv))
+                .NotEq => from_equality(not3(cypher_eq(lv, rv)))
+                .Lt | .Le | .Gt | .Ge => {
+                    if lv is .Null || rv is .Null {
+                        return .Null
+                    }
+                    let c = cypher_cmp(lv, rv)
+                    match op {
+                        .Lt => .Bool(c == .Less)
+                        .Le => .Bool(c == .Less || c == .Equal)
+                        .Gt => .Bool(c == .Greater)
+                        .Ge => .Bool(c == .Greater || c == .Equal)
+                        _ => .Null
+                    }
+                }
+                .In => {
+                    if rv is .Null {
+                        return .Null
+                    }
+                    let .List(xs) = rv else { return .Bool(false) }
+                    let saw_undef = false
+                    for elem in xs {
+                        match cypher_eq(lv, elem) {
+                            .True => return .Bool(true)
+                            .Undefined => saw_undef = true
+                            .False => {}
+                        }
+                    }
+                    if saw_undef { .Null } else { .Bool(false) }
+                }
+                .StartsWith => match (lv, rv) {
+                    (.Str(a), .Str(b)) => .Bool(a.starts_with(b))
+                    _ => .Null
+                }
+                .EndsWith => match (lv, rv) {
+                    (.Str(a), .Str(b)) => .Bool(a.ends_with(b))
+                    _ => .Null
+                }
+                .Contains => match (lv, rv) {
+                    (.Str(a), .Str(b)) => .Bool(a.contains(b))
+                    _ => .Null
+                }
+                .Add => match (lv, rv) {
+                    (.Null, _) | (_, .Null) => .Null
+                    (.Int(a), .Int(b)) => .Int(a + b)
+                    (.Float(a), .Float(b)) => .Float(a + b)
+                    (.Int(a), .Float(b)) => .Float(a.to_f64() + b)
+                    (.Float(a), .Int(b)) => .Float(a + b.to_f64())
+                    (.Str(a), .Str(b)) => {
+                        let out = a.clone()
+                        out.push(b)
+                        .Str(out)
+                    }
+                    (.Str(a), b) => {
+                        let out = a.clone()
+                        out.push(value_to_display(b))
+                        .Str(out)
+                    }
+                    (a, .Str(b)) => {
+                        let out = value_to_display(a)
+                        out.push(b)
+                        .Str(out)
+                    }
+                    (.List(a), .List(b)) => {
+                        let out = a.clone()
+                        for x in b { out.push(x.clone()) }
+                        .List(out)
+                    }
+                    _ => fail NeoError.invalid_arg("Unsupported '+' operand types")
+                }
+                .Sub => match (lv, rv) {
+                    (.Null, _) | (_, .Null) => .Null
+                    (.Int(a), .Int(b)) => .Int(a - b)
+                    (.Float(a), .Float(b)) => .Float(a - b)
+                    (.Int(a), .Float(b)) => .Float(a.to_f64() - b)
+                    (.Float(a), .Int(b)) => .Float(a - b.to_f64())
+                    _ => fail NeoError.invalid_arg("Unsupported '-' operand types")
+                }
+                .Mul => match (lv, rv) {
+                    (.Null, _) | (_, .Null) => .Null
+                    (.Int(a), .Int(b)) => .Int(a * b)
+                    (.Float(a), .Float(b)) => .Float(a * b)
+                    (.Int(a), .Float(b)) => .Float(a.to_f64() * b)
+                    (.Float(a), .Int(b)) => .Float(a * b.to_f64())
+                    _ => fail NeoError.invalid_arg("Unsupported '*' operand types")
+                }
+                .Div => match (lv, rv) {
+                    (.Null, _) | (_, .Null) => .Null
+                    (.Int(a), .Int(b)) => {
+                        if b == 0 { fail NeoError.invalid_arg("Division by zero") }
+                        .Int(a / b)
+                    }
+                    (.Float(a), .Float(b)) => .Float(a / b)
+                    (.Int(a), .Float(b)) => .Float(a.to_f64() / b)
+                    (.Float(a), .Int(b)) => .Float(a / b.to_f64())
+                    _ => fail NeoError.invalid_arg("Unsupported '/' operand types")
+                }
+                .Mod => match (lv, rv) {
+                    (.Null, _) | (_, .Null) => .Null
+                    (.Int(a), .Int(b)) => {
+                        if b == 0 { fail NeoError.invalid_arg("Modulo by zero") }
+                        .Int(a % b)
+                    }
+                    _ => fail NeoError.invalid_arg("Unsupported '%' operand types")
+                }
+            }
+        }
+        .Case { subject, branches, else_expr } => {
+            if subject is .Some(subj_box) {
+                let sv = eval_expr(store, row, params, subj_box.get())?
+                for br in branches {
+                    let wv = eval_expr(store, row, params, br.when_expr)?
+                    if cypher_eq(sv, wv) == .True {
+                        return eval_expr(store, row, params, br.then_expr)?
+                    }
+                }
+            } else {
+                for br in branches {
+                    let wv = eval_expr(store, row, params, br.when_expr)?
+                    if to_equality(wv) == .True {
+                        return eval_expr(store, row, params, br.then_expr)?
+                    }
+                }
+            }
+            if else_expr is .Some(eb) {
+                eval_expr(store, row, params, eb.get())?
+            } else {
+                .Null
+            }
+        }
+        .FuncCall { name, args, .. } => eval_scalar_func(store, row, params, name, args)?
+    }
+}
+
+priv fn eval_scalar_func(store: GraphStore, row: BindingRow, params: Vec<PropEntry>, name: str, args: Vec<Expr>) -> CypherValue fails { NeoError } {
+    if name == "coalesce" {
+        for a in args {
+            let v = eval_expr(store, row, params, a)?
+            if !(v is .Null) { return v }
+        }
+        return .Null
+    }
+    let vals: Vec<CypherValue> = []
+    for a in args {
+        vals.push(eval_expr(store, row, params, a)?)
+    }
+    if name == "id" && vals.len() == 1 {
+        match vals[0] {
+            .Node(n) => return .Int(n.id)
+            .Rel(r) => return .Int(r.id)
+            .Null => return .Null
+            _ => return .Null
+        }
+    }
+    if name == "elementid" && vals.len() == 1 {
+        match vals[0] {
+            .Node(n) => return .Str(n.element_id.clone())
+            .Rel(r) => return .Str(r.element_id.clone())
+            .Null => return .Null
+            _ => return .Null
+        }
+    }
+    if name == "labels" && vals.len() == 1 {
+        match vals[0] {
+            .Node(n) => {
+                let ls: Vec<CypherValue> = []
+                let src = if store.node_to_value(n.id) is .Some(f) { f.labels } else { n.labels.clone() }
+                for l in src { ls.push(.Str(l.clone())) }
+                return .List(ls)
+            }
+            .Null => return .Null
+            _ => return .Null
+        }
+    }
+    if name == "type" && vals.len() == 1 {
+        match vals[0] {
+            .Rel(r) => return .Str(r.rel_type.clone())
+            .Null => return .Null
+            _ => return .Null
+        }
+    }
+    if name == "keys" && vals.len() == 1 {
+        let out: Vec<CypherValue> = []
+        match vals[0] {
+            .Node(n) => {
+                let src = if store.node_to_value(n.id) is .Some(f) { f.props } else { n.props.clone() }
+                for p in src { out.push(.Str(p.key.clone())) }
+                return .List(out)
+            }
+            .Rel(r) => {
+                let src = if store.rel_to_value(r.id) is .Some(f) { f.props } else { r.props.clone() }
+                for p in src { out.push(.Str(p.key.clone())) }
+                return .List(out)
+            }
+            .Map(ps) => {
+                for p in ps { out.push(.Str(p.key.clone())) }
+                return .List(out)
+            }
+            .Null => return .Null
+            _ => return .Null
+        }
+    }
+    if name == "properties" && vals.len() == 1 {
+        match vals[0] {
+            .Node(n) => {
+                let src = if store.node_to_value(n.id) is .Some(f) { f.props } else { n.props.clone() }
+                return .Map(src)
+            }
+            .Rel(r) => {
+                let src = if store.rel_to_value(r.id) is .Some(f) { f.props } else { r.props.clone() }
+                return .Map(src)
+            }
+            .Map(ps) => return .Map(ps.clone())
+            .Null => return .Null
+            _ => return .Null
+        }
+    }
+    if (name == "size" || name == "length") && vals.len() == 1 {
+        match vals[0] {
+            .List(xs) => return .Int(xs.len().to_i64())
+            .Str(s) => {
+                let cnt: i64 = 0
+                for _ in s.chars() { cnt += 1 }
+                return .Int(cnt)
+            }
+            .Path(p) => return .Int(p.rels.len().to_i64())
+            .Null => return .Null
+            _ => return .Null
+        }
+    }
+    if name == "nodes" && vals.len() == 1 {
+        let .Path(p) = vals[0] else { return .Null }
+        let out: Vec<CypherValue> = []
+        for n in p.nodes { out.push(.Node(n.clone())) }
+        return .List(out)
+    }
+    if name == "relationships" && vals.len() == 1 {
+        let .Path(p) = vals[0] else { return .Null }
+        let out: Vec<CypherValue> = []
+        for r in p.rels { out.push(.Rel(r.clone())) }
+        return .List(out)
+    }
+    if name == "startnode" && vals.len() == 1 {
+        let .Rel(r) = vals[0] else { return .Null }
+        if store.node_to_value(r.start_id) is .Some(nv) { return .Node(nv) }
+        return .Null
+    }
+    if name == "endnode" && vals.len() == 1 {
+        let .Rel(r) = vals[0] else { return .Null }
+        if store.node_to_value(r.end_id) is .Some(nv) { return .Node(nv) }
+        return .Null
+    }
+    if name == "tolower" && vals.len() == 1 {
+        let .Str(s) = vals[0] else { return .Null }
+        return .Str(ascii_lower(s))
+    }
+    if name == "toupper" && vals.len() == 1 {
+        let .Str(s) = vals[0] else { return .Null }
+        return .Str(ascii_upper(s))
+    }
+    if name == "trim" && vals.len() == 1 {
+        let .Str(s) = vals[0] else { return .Null }
+        return .Str(s.trim())
+    }
+    if name == "tostring" && vals.len() == 1 {
+        if vals[0] is .Null { return .Null }
+        return .Str(value_to_display(vals[0]))
+    }
+    if name == "tointeger" && vals.len() == 1 {
+        match vals[0] {
+            .Int(n) => return .Int(n)
+            .Float(f) => return .Int(f.to_i64())
+            .Str(s) => {
+                let parsed: Option<i64> = try std.num.parse_i64(s.trim())
+                match parsed { .Some(v) => return .Int(v), .None => return .Null }
+            }
+            _ => return .Null
+        }
+    }
+    if name == "tofloat" && vals.len() == 1 {
+        match vals[0] {
+            .Float(f) => return .Float(f)
+            .Int(n) => return .Float(n.to_f64())
+            .Str(s) => {
+                let parsed: Option<f64> = try std.num.parse_f64(s.trim())
+                match parsed { .Some(v) => return .Float(v), .None => return .Null }
+            }
+            _ => return .Null
+        }
+    }
+    if name == "abs" && vals.len() == 1 {
+        match vals[0] {
+            .Int(n) => return .Int(if n < 0 { -n } else { n })
+            .Float(f) => return .Float(if f < 0.0 { -f } else { f })
+            _ => return .Null
+        }
+    }
+    if name == "head" && vals.len() == 1 {
+        let .List(xs) = vals[0] else { return .Null }
+        if xs.is_empty() { return .Null }
+        return xs[0].clone()
+    }
+    if name == "last" && vals.len() == 1 {
+        let .List(xs) = vals[0] else { return .Null }
+        if xs.is_empty() { return .Null }
+        return xs[xs.len() - 1].clone()
+    }
+    if name == "tail" && vals.len() == 1 {
+        let .List(xs) = vals[0] else { return .Null }
+        if xs.len() <= 1 { return .List([]) }
+        return .List(xs.slice(1, xs.len()))
+    }
+    if name == "range" && (vals.len() == 2 || vals.len() == 3) {
+        let .Int(s_v) = vals[0] else { return .Null }
+        let .Int(e_v) = vals[1] else { return .Null }
+        let step: i64 = if vals.len() == 3 {
+            match vals[2] { .Int(st) => st, _ => 1 }
+        } else { 1 }
+        if step == 0 { fail NeoError.invalid_arg("range() step cannot be 0") }
+        let out: Vec<CypherValue> = []
+        let cur = s_v
+        while (step > 0 && cur <= e_v) || (step < 0 && cur >= e_v) {
+            out.push(.Int(cur))
+            cur += step
+        }
+        return .List(out)
+    }
+    fail NeoError.syntax("Unknown or invalid function call: $name")
+}
+
+priv fn is_agg_func_name(name: str) -> bool {
+    name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max" || name == "collect"
+}
+
+priv fn expr_has_agg(e: Expr) -> bool {
+    match e {
+        .FuncCall { name, args, .. } => {
+            if is_agg_func_name(name) { return true }
+            for a in args {
+                if expr_has_agg(a) { return true }
+            }
+            false
+        }
+        .Binary { left, right, .. } => expr_has_agg(left.get()) || expr_has_agg(right.get())
+        .Unary { expr, .. } => expr_has_agg(expr.get())
+        .Prop { target, .. } => expr_has_agg(target.get())
+        .Index { target, index } => expr_has_agg(target.get()) || expr_has_agg(index.get())
+        .ListLit(xs) => {
+            for x in xs { if expr_has_agg(x) { return true } }
+            false
+        }
+        .MapLit(ms) => {
+            for m in ms { if expr_has_agg(m.value) { return true } }
+            false
+        }
+        .Case { subject, branches, else_expr } => {
+            if subject is .Some(sb) { if expr_has_agg(sb.get()) { return true } }
+            for br in branches {
+                if expr_has_agg(br.when_expr) || expr_has_agg(br.then_expr) { return true }
+            }
+            if else_expr is .Some(eb) { if expr_has_agg(eb.get()) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn eval_agg_expr(store: GraphStore, group: Vec<BindingRow>, params: Vec<PropEntry>, expr: Expr) -> CypherValue fails { NeoError } {
+    match expr {
+        .FuncCall { name, distinct, args } if is_agg_func_name(name) => {
+            if name == "count" {
+                if args.len() == 1 && args[0] is .Star {
+                    return .Int(group.len().to_i64())
+                }
+                let seen: Vec<CypherValue> = []
+                let cnt: i64 = 0
+                for r in group {
+                    let v: CypherValue = if args.is_empty() { CypherValue.Int(1) } else { eval_expr(store, r, params, args[0])? }
+                    if v is .Null { continue }
+                    if distinct {
+                        let dup = false
+                        for s in seen { if cypher_eq(s, v) == .True { dup = true; break } }
+                        if dup { continue }
+                        seen.push(v)
+                    }
+                    cnt += 1
+                }
+                return .Int(cnt)
+            }
+            if name == "sum" && args.len() == 1 {
+                let sum_i: i64 = 0
+                let sum_f: f64 = 0.0
+                let is_float = false
+                for r in group {
+                    let v = eval_expr(store, r, params, args[0])?
+                    match v {
+                        .Int(n) => { sum_i += n; sum_f += n.to_f64() }
+                        .Float(f) => { is_float = true; sum_f += f }
+                        _ => {}
+                    }
+                }
+                return if is_float { .Float(sum_f) } else { .Int(sum_i) }
+            }
+            if name == "avg" && args.len() == 1 {
+                let sum_f: f64 = 0.0
+                let cnt: u64 = 0
+                for r in group {
+                    let v = eval_expr(store, r, params, args[0])?
+                    match v {
+                        .Int(n) => { sum_f += n.to_f64(); cnt += 1 }
+                        .Float(f) => { sum_f += f; cnt += 1 }
+                        _ => {}
+                    }
+                }
+                if cnt == 0 { return .Null }
+                return .Float(sum_f / cnt.to_f64())
+            }
+            if name == "min" && args.len() == 1 {
+                let best: Option<CypherValue> = .None
+                for r in group {
+                    let v = eval_expr(store, r, params, args[0])?
+                    if v is .Null { continue }
+                    match best {
+                        .None => best = .Some(v)
+                        .Some(cur) => if cypher_cmp(v, cur) == .Less { best = .Some(v) }
+                    }
+                }
+                return best ?? .Null
+            }
+            if name == "max" && args.len() == 1 {
+                let best: Option<CypherValue> = .None
+                for r in group {
+                    let v = eval_expr(store, r, params, args[0])?
+                    if v is .Null { continue }
+                    match best {
+                        .None => best = .Some(v)
+                        .Some(cur) => if cypher_cmp(v, cur) == .Greater { best = .Some(v) }
+                    }
+                }
+                return best ?? .Null
+            }
+            if name == "collect" && args.len() == 1 {
+                let out: Vec<CypherValue> = []
+                for r in group {
+                    let v = eval_expr(store, r, params, args[0])?
+                    if v is .Null { continue }
+                    if distinct {
+                        let dup = false
+                        for s in out { if cypher_eq(s, v) == .True { dup = true; break } }
+                        if dup { continue }
+                    }
+                    out.push(v)
+                }
+                return .List(out)
+            }
+            .Null
+        }
+        _ => {
+            if group.is_empty() {
+                .Null
+            } else {
+                eval_expr(store, group[0], params, expr)?
+            }
+        }
+    }
+}
+
+priv fn node_matches_pattern(store: GraphStore, row: BindingRow, params: Vec<PropEntry>, nid: i64, np: NodePattern) -> bool fails { NeoError } {
+    if nid < 0 || nid.to_u64() >= store.nodes.len() || !store.nodes[nid.to_u64()].alive {
+        return false
+    }
+    let node = store.nodes[nid.to_u64()]
+    for lbl in np.labels {
+        if !node.labels.contains(lbl) {
+            return false
+        }
+    }
+    for pe in np.props {
+        let want = eval_expr(store, row, params, pe.value)?
+        let got = map_lookup(node.props, pe.key) ?? .Null
+        if cypher_eq(got, want) != .True {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rel_matches_props(store: GraphStore, row: BindingRow, params: Vec<PropEntry>, rid: i64, props: Vec<MapEntryExpr>) -> bool fails { NeoError } {
+    if props.is_empty() {
+        return true
+    }
+    let rel = store.rels[rid.to_u64()]
+    for pe in props {
+        let want = eval_expr(store, row, params, pe.value)?
+        let got = map_lookup(rel.props, pe.key) ?? .Null
+        if cypher_eq(got, want) != .True {
+            return false
+        }
+    }
+    true
+}
+
+priv fn expand_var_len(
+    store: GraphStore,
+    start_id: i64,
+    rp: RelPattern,
+    used_rels: Vec<i64>,
+    cur_nodes: Vec<i64>,
+    cur_rels: Vec<i64>,
+    mut out: Vec<(i64, Vec<i64>, Vec<i64>)>,
+) {
+    let depth = cur_rels.len()
+    if depth >= rp.min_hops {
+        let last_n = cur_nodes[cur_nodes.len() - 1]
+        out.push((last_n, cur_nodes.clone(), cur_rels.clone()))
+    }
+    if depth >= rp.max_hops {
+        return
+    }
+    let last_n = cur_nodes[cur_nodes.len() - 1]
+    let steps = store.incident_steps(last_n, rp.dir, rp.rel_types)
+    for st in steps {
+        let rid = st.0
+        let next_nid = st.1
+        if used_rels.contains(rid) || cur_rels.contains(rid) {
+            continue
+        }
+        let nn = cur_nodes.clone()
+        nn.push(next_nid)
+        let nr = cur_rels.clone()
+        nr.push(rid)
+        expand_var_len(store, start_id, rp, used_rels, nn, nr, mut out)
+    }
+}
+
+priv fn match_path_from_row(store: GraphStore, base: BindingRow, params: Vec<PropEntry>, pat: PathPattern) -> Vec<BindingRow> fails { NeoError } {
+    // Handle shortestPath((a)-[...]->(b))
+    if pat.shortest_path && pat.steps.len() == 1 {
+        let results: Vec<BindingRow> = []
+        let start_cands: Vec<i64> = []
+        if pat.start.var_name is .Some(sv) {
+            if base.has(sv) {
+                if base.get(sv) is .Node(nv) {
+                    if node_matches_pattern(store, base, params, nv.id, pat.start)? {
+                        start_cands.push(nv.id)
+                    }
+                }
+            } else {
+                for n in store.nodes {
+                    if n.alive && node_matches_pattern(store, base, params, n.id, pat.start)? {
+                        start_cands.push(n.id)
+                    }
+                }
+            }
+        } else {
+            for n in store.nodes {
+                if n.alive && node_matches_pattern(store, base, params, n.id, pat.start)? {
+                    start_cands.push(n.id)
+                }
+            }
+        }
+        let rp = pat.steps[0].0
+        let end_np = pat.steps[0].1
+        let end_cands: Vec<i64> = []
+        if end_np.var_name is .Some(ev) {
+            if base.has(ev) {
+                if base.get(ev) is .Node(nv) {
+                    if node_matches_pattern(store, base, params, nv.id, end_np)? {
+                        end_cands.push(nv.id)
+                    }
+                }
+            } else {
+                for n in store.nodes {
+                    if n.alive && node_matches_pattern(store, base, params, n.id, end_np)? {
+                        end_cands.push(n.id)
+                    }
+                }
+            }
+        } else {
+            for n in store.nodes {
+                if n.alive && node_matches_pattern(store, base, params, n.id, end_np)? {
+                    end_cands.push(n.id)
+                }
+            }
+        }
+        let max_h = if rp.is_var_len { rp.max_hops } else { 15 }
+        for sid in start_cands {
+            for eid in end_cands {
+                if store.shortest_path_bfs(sid, eid, rp.dir, rp.rel_types, max_h) is .Some(pv) {
+                    let r = base.clone()
+                    if pat.start.var_name is .Some(sv) {
+                        if store.node_to_value(sid) is .Some(nv) { r.set(sv, .Node(nv)) }
+                    }
+                    if end_np.var_name is .Some(ev) {
+                        if store.node_to_value(eid) is .Some(nv) { r.set(ev, .Node(nv)) }
+                    }
+                    if pat.path_var is .Some(pvar) {
+                        r.set(pvar, .Path(pv))
+                    }
+                    results.push(move r)
+                }
+            }
+        }
+        return results
+    }
+
+    // Standard multi-hop pattern match
+    let states: Vec<(BindingRow, i64, Vec<i64>, Vec<i64>, Vec<i64>)> = []
+    let start_ids: Vec<i64> = []
+    if pat.start.var_name is .Some(sv) {
+        if base.has(sv) {
+            if base.get(sv) is .Node(nv) {
+                if node_matches_pattern(store, base, params, nv.id, pat.start)? {
+                    start_ids.push(nv.id)
+                }
+            }
+        } else {
+            for n in store.nodes {
+                if n.alive && node_matches_pattern(store, base, params, n.id, pat.start)? {
+                    start_ids.push(n.id)
+                }
+            }
+        }
+    } else {
+        for n in store.nodes {
+            if n.alive && node_matches_pattern(store, base, params, n.id, pat.start)? {
+                start_ids.push(n.id)
+            }
+        }
+    }
+    for sid in start_ids {
+        let r = base.clone()
+        if pat.start.var_name is .Some(sv) {
+            if store.node_to_value(sid) is .Some(nv) {
+                r.set(sv, .Node(nv))
+            }
+        }
+        states.push((move r, sid, [], [sid], []))
+    }
+
+    for step in pat.steps {
+        let rp = step.0
+        let target_np = step.1
+        let next_states: Vec<(BindingRow, i64, Vec<i64>, Vec<i64>, Vec<i64>)> = []
+        for st in states {
+            let cur_row = st.0
+            let cur_nid = st.1
+            let used_rels = st.2
+            let path_nodes = st.3
+            let path_rels = st.4
+            if rp.is_var_len {
+                let expanded: Vec<(i64, Vec<i64>, Vec<i64>)> = []
+                expand_var_len(store, cur_nid, rp, used_rels, [cur_nid], [], mut expanded)
+                for ex in expanded {
+                    let end_nid = ex.0
+                    let seg_nodes = ex.1
+                    let seg_rels = ex.2
+                    if target_np.var_name is .Some(tv) {
+                        if cur_row.has(tv) {
+                            let .Node(bound_n) = cur_row.get(tv) else { continue }
+                            if bound_n.id != end_nid { continue }
+                        }
+                    }
+                    if !node_matches_pattern(store, cur_row, params, end_nid, target_np)? {
+                        continue
+                    }
+                    let nr = cur_row.clone()
+                    if target_np.var_name is .Some(tv) {
+                        if store.node_to_value(end_nid) is .Some(nv) { nr.set(tv, .Node(nv)) }
+                    }
+                    if rp.var_name is .Some(rv) {
+                        let rlist: Vec<CypherValue> = []
+                        for rid in seg_rels {
+                            if store.rel_to_value(rid) is .Some(rval) { rlist.push(.Rel(rval)) }
+                        }
+                        nr.set(rv, .List(rlist))
+                    }
+                    let new_used = used_rels.clone()
+                    let new_pnodes = path_nodes.clone()
+                    let new_prels = path_rels.clone()
+                    for k in 1..seg_nodes.len() { new_pnodes.push(seg_nodes[k]) }
+                    for rid in seg_rels {
+                        new_used.push(rid)
+                        new_prels.push(rid)
+                    }
+                    next_states.push((move nr, end_nid, move new_used, move new_pnodes, move new_prels))
+                }
+            } else {
+                let adj = store.incident_steps(cur_nid, rp.dir, rp.rel_types)
+                for edge in adj {
+                    let rid = edge.0
+                    let end_nid = edge.1
+                    if used_rels.contains(rid) {
+                        continue
+                    }
+                    if rp.var_name is .Some(rv) {
+                        if cur_row.has(rv) {
+                            let .Rel(bound_r) = cur_row.get(rv) else { continue }
+                            if bound_r.id != rid { continue }
+                        }
+                    }
+                    if !rel_matches_props(store, cur_row, params, rid, rp.props)? {
+                        continue
+                    }
+                    if target_np.var_name is .Some(tv) {
+                        if cur_row.has(tv) {
+                            let .Node(bound_n) = cur_row.get(tv) else { continue }
+                            if bound_n.id != end_nid { continue }
+                        }
+                    }
+                    if !node_matches_pattern(store, cur_row, params, end_nid, target_np)? {
+                        continue
+                    }
+                    let nr = cur_row.clone()
+                    if rp.var_name is .Some(rv) {
+                        if store.rel_to_value(rid) is .Some(rval) { nr.set(rv, .Rel(rval)) }
+                    }
+                    if target_np.var_name is .Some(tv) {
+                        if store.node_to_value(end_nid) is .Some(nv) { nr.set(tv, .Node(nv)) }
+                    }
+                    let new_used = used_rels.clone()
+                    new_used.push(rid)
+                    let new_pnodes = path_nodes.clone()
+                    new_pnodes.push(end_nid)
+                    let new_prels = path_rels.clone()
+                    new_prels.push(rid)
+                    next_states.push((move nr, end_nid, move new_used, move new_pnodes, move new_prels))
+                }
+            }
+        }
+        states = move next_states
+    }
+
+    let final_rows: Vec<BindingRow> = []
+    for st in states {
+        let r = st.0.clone()
+        if pat.path_var is .Some(pvar) {
+            let pnodes: Vec<NodeValue> = []
+            let prels: Vec<RelValue> = []
+            for nid in st.3 {
+                if store.node_to_value(nid) is .Some(nv) { pnodes.push(nv) }
+            }
+            for rid in st.4 {
+                if store.rel_to_value(rid) is .Some(rv) { prels.push(rv) }
+            }
+            r.set(pvar, .Path(PathValue { nodes: pnodes, rels: prels }))
+        }
+        final_rows.push(move r)
+    }
+    final_rows
+}
+
+priv fn collect_pattern_vars(pats: Vec<PathPattern>) -> Vec<str> {
+    let vars: Vec<str> = []
+    for pat in pats {
+        if pat.path_var is .Some(v) { if !vars.contains(v) { vars.push(v.clone()) } }
+        if pat.start.var_name is .Some(v) { if !vars.contains(v) { vars.push(v.clone()) } }
+        for st in pat.steps {
+            if st.0.var_name is .Some(v) { if !vars.contains(v) { vars.push(v.clone()) } }
+            if st.1.var_name is .Some(v) { if !vars.contains(v) { vars.push(v.clone()) } }
+        }
+    }
+    vars
+}
+
+priv fn create_node_from_pattern(
+    mut store: GraphStore,
+    mut row: BindingRow,
+    params: Vec<PropEntry>,
+    np: NodePattern,
+    mut counters: QueryCounters,
+    mut ops: Vec<WalOp>,
+) -> i64 fails { NeoError } {
+    if np.var_name is .Some(v) {
+        if row.has(v) {
+            if row.get(v) is .Node(existing) {
+                return existing.id
+            }
+        }
+    }
+    let props: Vec<PropEntry> = []
+    for pe in np.props {
+        let val = eval_expr(store, row, params, pe.value)?
+        map_set(mut props, pe.key, move val)
+    }
+    let nid = store.create_node(np.labels, props, mut ops)?
+    counters.nodes_created += 1
+    counters.labels_added += np.labels.len()
+    counters.properties_set += np.props.len()
+    if np.var_name is .Some(v) {
+        if store.node_to_value(nid) is .Some(nv) {
+            row.set(v, .Node(nv))
+        }
+    }
+    nid
+}
+
+priv fn create_pattern_for_row(
+    mut store: GraphStore,
+    mut row: BindingRow,
+    params: Vec<PropEntry>,
+    pat: PathPattern,
+    mut counters: QueryCounters,
+    mut ops: Vec<WalOp>,
+) fails { NeoError } {
+    let cur_nid = create_node_from_pattern(mut store, mut row, params, pat.start, mut counters, mut ops)?
+    for st in pat.steps {
+        let rp = st.0
+        let target_np = st.1
+        let next_nid = create_node_from_pattern(mut store, mut row, params, target_np, mut counters, mut ops)?
+        if rp.rel_types.is_empty() {
+            fail NeoError.syntax("CREATE relationship requires a relationship type")
+        }
+        let rtype = rp.rel_types[0]
+        let rprops: Vec<PropEntry> = []
+        for pe in rp.props {
+            let val = eval_expr(store, row, params, pe.value)?
+            map_set(mut rprops, pe.key, move val)
+        }
+        let s_id = if rp.dir == .Incoming { next_nid } else { cur_nid }
+        let e_id = if rp.dir == .Incoming { cur_nid } else { next_nid }
+        let rid = store.create_rel(s_id, e_id, rtype, rprops, mut ops)?
+        counters.relationships_created += 1
+        counters.properties_set += rp.props.len()
+        if rp.var_name is .Some(rv) {
+            if store.rel_to_value(rid) is .Some(rval) {
+                row.set(rv, .Rel(rval))
+            }
+        }
+        cur_nid = next_nid
+    }
+}
+
+priv fn apply_set_actions(
+    mut store: GraphStore,
+    mut row: BindingRow,
+    params: Vec<PropEntry>,
+    actions: Vec<SetAction>,
+    mut counters: QueryCounters,
+    mut ops: Vec<WalOp>,
+) fails { NeoError } {
+    for act in actions {
+        match act {
+            .SetProp { var_name, key, value } => {
+                let target = row.get(var_name)
+                let new_val = eval_expr(store, row, params, value)?
+                match target {
+                    .Node(n) => {
+                        store.set_node_prop(n.id, key, move new_val, mut ops)?
+                        counters.properties_set += 1
+                        if store.node_to_value(n.id) is .Some(fresh) {
+                            row.set(var_name, .Node(fresh))
+                        }
+                    }
+                    .Rel(r) => {
+                        store.set_rel_prop(r.id, key, move new_val, mut ops)?
+                        counters.properties_set += 1
+                        if store.rel_to_value(r.id) is .Some(fresh) {
+                            row.set(var_name, .Rel(fresh))
+                        }
+                    }
+                    .Null => {}
+                    _ => fail NeoError.invalid_arg("Cannot SET property on non-entity variable '$var_name'")
+                }
+            }
+            .SetLabel { var_name, label } => {
+                if row.get(var_name) is .Node(n) {
+                    if store.add_node_label(n.id, label, mut ops)? {
+                        counters.labels_added += 1
+                    }
+                    if store.node_to_value(n.id) is .Some(fresh) {
+                        row.set(var_name, .Node(fresh))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn project_rows(
+    store: GraphStore,
+    rows: Vec<BindingRow>,
+    params: Vec<PropEntry>,
+    distinct: bool,
+    items: Vec<ReturnItem>,
+    order_by: Vec<OrderItem>,
+    skip: Option<Expr>,
+    limit: Option<Expr>,
+) -> (Vec<str>, Vec<Vec<CypherValue>>, Vec<BindingRow>) fails { NeoError } {
+    // Expand RETURN *
+    let expanded_items: Vec<ReturnItem> = []
+    for it in items {
+        if it.expr is .Star {
+            if !rows.is_empty() {
+                for e in rows[0].entries {
+                    expanded_items.push(ReturnItem { expr: .Var(e.key.clone()), alias: e.key.clone() })
+                }
+            }
+        } else {
+            expanded_items.push(it.clone())
+        }
+    }
+    let fields: Vec<str> = []
+    let has_agg = false
+    for it in expanded_items {
+        fields.push(it.alias.clone())
+        if expr_has_agg(it.expr) {
+            has_agg = true
+        }
+    }
+
+    let proj_rows: Vec<(Vec<CypherValue>, BindingRow)> = []
+    if has_agg {
+        // Group by non-aggregating return expressions
+        let groups_keys: Vec<Vec<CypherValue>> = []
+        let groups_rows: Vec<Vec<BindingRow>> = []
+        for r in rows {
+            let key: Vec<CypherValue> = []
+            for it in expanded_items {
+                if !expr_has_agg(it.expr) {
+                    key.push(eval_expr(store, r, params, it.expr)?)
+                }
+            }
+            let found_idx: Option<u64> = .None
+            for gi in 0..groups_keys.len() {
+                let gk = groups_keys[gi]
+                let same = true
+                for ki in 0..gk.len() {
+                    if cypher_cmp(gk[ki], key[ki]) != .Equal {
+                        same = false
+                        break
+                    }
+                }
+                if same {
+                    found_idx = .Some(gi)
+                    break
+                }
+            }
+            match found_idx {
+                .Some(gi) => groups_rows[gi].push(r.clone())
+                .None => {
+                    groups_keys.push(move key)
+                    groups_rows.push([r.clone()])
+                }
+            }
+        }
+        // Special case: SELECT count(*) on 0 rows returns 1 row with 0
+        if groups_rows.is_empty() {
+            let all_agg = true
+            for it in expanded_items {
+                if !expr_has_agg(it.expr) { all_agg = false }
+            }
+            if all_agg {
+                groups_rows.push([])
+            }
+        }
+        for grp in groups_rows {
+            let vals: Vec<CypherValue> = []
+            let next_b = BindingRow.empty()
+            for it in expanded_items {
+                let v = eval_agg_expr(store, grp, params, it.expr)?
+                next_b.set(it.alias, v.clone())
+                vals.push(move v)
+            }
+            proj_rows.push((move vals, move next_b))
+        }
+    } else {
+        for r in rows {
+            let vals: Vec<CypherValue> = []
+            let next_b = BindingRow.empty()
+            for it in expanded_items {
+                let v = eval_expr(store, r, params, it.expr)?
+                next_b.set(it.alias, v.clone())
+                vals.push(move v)
+            }
+            proj_rows.push((move vals, move next_b))
+        }
+    }
+
+    // Refresh entity values in output rows
+    for i in 0..proj_rows.len() {
+        for j in 0..proj_rows[i].0.len() {
+            match proj_rows[i].0[j] {
+                .Node(n) => {
+                    if store.node_to_value(n.id) is .Some(fresh) {
+                        proj_rows[i].0[j] = .Node(fresh)
+                    }
+                }
+                .Rel(r) => {
+                    if store.rel_to_value(r.id) is .Some(fresh) {
+                        proj_rows[i].0[j] = .Rel(fresh)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // DISTINCT
+    if distinct {
+        let uniq: Vec<(Vec<CypherValue>, BindingRow)> = []
+        for pr in proj_rows {
+            let dup = false
+            for u in uniq {
+                if u.0.len() == pr.0.len() {
+                    let eq_all = true
+                    for k in 0..u.0.len() {
+                        if cypher_cmp(u.0[k], pr.0[k]) != .Equal {
+                            eq_all = false
+                            break
+                        }
+                    }
+                    if eq_all { dup = true; break }
+                }
+            }
+            if !dup { uniq.push(pr.clone()) }
+        }
+        proj_rows = move uniq
+    }
+
+    // ORDER BY (insertion sort preserving stability)
+    if !order_by.is_empty() && proj_rows.len() > 1 {
+        let sort_keys: Vec<Vec<CypherValue>> = []
+        for pr in proj_rows {
+            let ks: Vec<CypherValue> = []
+            for oi in order_by {
+                // Allow ordering by alias or expression evaluated against projected binding
+                let v = eval_expr(store, pr.1, params, oi.expr)?
+                ks.push(move v)
+            }
+            sort_keys.push(move ks)
+        }
+        for i in 1..proj_rows.len() {
+            let j = i
+            while j > 0 {
+                let cmp_res: Ordering = .Equal
+                for k in 0..order_by.len() {
+                    let c = cypher_cmp(sort_keys[j - 1][k], sort_keys[j][k])
+                    if c != .Equal {
+                        cmp_res = if order_by[k].desc {
+                            match c { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+                        } else { c }
+                        break
+                    }
+                }
+                if cmp_res == .Greater {
+                    let tmp_r = proj_rows[j - 1].clone()
+                    proj_rows[j - 1] = proj_rows[j].clone()
+                    proj_rows[j] = move tmp_r
+                    let tmp_k = sort_keys[j - 1].clone()
+                    sort_keys[j - 1] = sort_keys[j].clone()
+                    sort_keys[j] = move tmp_k
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
+    // SKIP / LIMIT
+    let start_idx: u64 = if skip is .Some(se) {
+        let sv = eval_expr(store, BindingRow.empty(), params, se)?
+        match sv { .Int(n) if n > 0 => n.to_u64(), _ => 0 }
+    } else { 0 }
+    let lim_opt: Option<u64> = if limit is .Some(le) {
+        let lv = eval_expr(store, BindingRow.empty(), params, le)?
+        match lv { .Int(n) if n >= 0 => .Some(n.to_u64()), _ => .None }
+    } else { .None }
+
+    let out_vals: Vec<Vec<CypherValue>> = []
+    let out_bindings: Vec<BindingRow> = []
+    let idx: u64 = 0
+    for pr in proj_rows {
+        if idx >= start_idx {
+            if lim_opt is .Some(lim) {
+                if out_vals.len() >= lim { break }
+            }
+            out_vals.push(pr.0.clone())
+            out_bindings.push(pr.1.clone())
+        }
+        idx += 1
+    }
+    (fields, out_vals, out_bindings)
+}
+
+priv fn exec_clauses(
+    mut store: GraphStore,
+    clauses: Vec<Clause>,
+    params: Vec<PropEntry>,
+    mut counters: QueryCounters,
+    mut ops: Vec<WalOp>,
+) -> (Vec<str>, Vec<Vec<CypherValue>>) fails { NeoError } {
+    let rows: Vec<BindingRow> = [BindingRow.empty()]
+    let final_fields: Vec<str> = []
+    let final_rows: Vec<Vec<CypherValue>> = []
+
+    for clause in clauses {
+        match clause {
+            .Match { optional, patterns, where_expr } => {
+                let next_rows: Vec<BindingRow> = []
+                let pat_vars = collect_pattern_vars(patterns)
+                for base in rows {
+                    let cur: Vec<BindingRow> = [base.clone()]
+                    for pat in patterns {
+                        let step_out: Vec<BindingRow> = []
+                        for r in cur {
+                            let matched = match_path_from_row(store, r, params, pat)?
+                            for m in move matched { step_out.push(move m) }
+                        }
+                        cur = move step_out
+                    }
+                    let filtered: Vec<BindingRow> = []
+                    for r in move cur {
+                        if where_expr is .Some(we) {
+                            let cond = eval_expr(store, r, params, we)?
+                            if to_equality(cond) == .True {
+                                filtered.push(move r)
+                            }
+                        } else {
+                            filtered.push(move r)
+                        }
+                    }
+                    if filtered.is_empty() && optional {
+                        let fallback = base.clone()
+                        for v in pat_vars {
+                            if !fallback.has(v) {
+                                fallback.set(v, .Null)
+                            }
+                        }
+                        next_rows.push(move fallback)
+                    } else {
+                        for f in move filtered { next_rows.push(move f) }
+                    }
+                }
+                rows = move next_rows
+            }
+            .Create { patterns } => {
+                for r in mut rows {
+                    for pat in patterns {
+                        create_pattern_for_row(mut store, mut r, params, pat, mut counters, mut ops)?
+                    }
+                }
+            }
+            .Merge { pattern, on_create, on_match } => {
+                let next_rows: Vec<BindingRow> = []
+                for base in rows {
+                    let matched = match_path_from_row(store, base, params, pattern)?
+                    if !matched.is_empty() {
+                        for m in move matched {
+                            let mr = m
+                            apply_set_actions(mut store, mut mr, params, on_match, mut counters, mut ops)?
+                            next_rows.push(move mr)
+                        }
+                    } else {
+                        let cr = base.clone()
+                        create_pattern_for_row(mut store, mut cr, params, pattern, mut counters, mut ops)?
+                        apply_set_actions(mut store, mut cr, params, on_create, mut counters, mut ops)?
+                        next_rows.push(move cr)
+                    }
+                }
+                rows = move next_rows
+            }
+            .Set { actions } => {
+                for r in mut rows {
+                    apply_set_actions(mut store, mut r, params, actions, mut counters, mut ops)?
+                }
+            }
+            .Remove { actions } => {
+                for r in mut rows {
+                    for act in actions {
+                        match act {
+                            .RemoveProp { var_name, key } => {
+                                match r.get(var_name) {
+                                    .Node(n) => {
+                                        store.set_node_prop(n.id, key, .Null, mut ops)?
+                                        counters.properties_set += 1
+                                    }
+                                    .Rel(rel) => {
+                                        store.set_rel_prop(rel.id, key, .Null, mut ops)?
+                                        counters.properties_set += 1
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            .RemoveLabel { var_name, label } => {
+                                if r.get(var_name) is .Node(n) {
+                                    if store.remove_node_label(n.id, label, mut ops)? {
+                                        counters.labels_removed += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .Delete { detach, exprs } => {
+                for r in rows {
+                    for ex in exprs {
+                        let v = eval_expr(store, r, params, ex)?
+                        match v {
+                            .Node(n) => {
+                                let del_rels = store.delete_node(n.id, detach, mut ops)?
+                                counters.nodes_deleted += 1
+                                counters.relationships_deleted += del_rels
+                            }
+                            .Rel(rel) => {
+                                store.delete_rel(rel.id, mut ops)?
+                                counters.relationships_deleted += 1
+                            }
+                            .Null => {}
+                            _ => fail NeoError.invalid_arg("DELETE expects a node or relationship")
+                        }
+                    }
+                }
+            }
+            .Unwind { expr, alias } => {
+                let next_rows: Vec<BindingRow> = []
+                for r in rows {
+                    let v = eval_expr(store, r, params, expr)?
+                    match v {
+                        .List(xs) => {
+                            for elem in xs {
+                                let nr = r.clone()
+                                nr.set(alias, elem.clone())
+                                next_rows.push(move nr)
+                            }
+                        }
+                        .Null => {}
+                        other => {
+                            let nr = r.clone()
+                            nr.set(alias, move other)
+                            next_rows.push(move nr)
+                        }
+                    }
+                }
+                rows = move next_rows
+            }
+            .With { distinct, items, where_expr, order_by, skip, limit } => {
+                let proj = project_rows(store, rows, params, distinct, items, order_by, skip, limit)?
+                let filtered: Vec<BindingRow> = []
+                for b in move proj.2 {
+                    if where_expr is .Some(we) {
+                        let cond = eval_expr(store, b, params, we)?
+                        if to_equality(cond) == .True {
+                            filtered.push(move b)
+                        }
+                    } else {
+                        filtered.push(move b)
+                    }
+                }
+                rows = move filtered
+            }
+            .Return { distinct, items, order_by, skip, limit } => {
+                let proj = project_rows(store, rows, params, distinct, items, order_by, skip, limit)?
+                final_fields = proj.0
+                final_rows = proj.1
+            }
+        }
+    }
+    (final_fields, final_rows)
+}
+
+pub fn execute_cypher(mut store: GraphStore, statement: str, params: Vec<PropEntry>) -> QueryResult fails { NeoError } {
+    let stmt = parse_cypher(statement)?
+    let counters = QueryCounters {}
+    let ops: Vec<WalOp> = []
+    match stmt {
+        .CreateIndex { def, if_not_exists } => {
+            store.schema.add_index(def.clone(), if_not_exists)?
+            counters.indexes_added += 1
+            ops.push(.CreateIndex { def: def })
+            QueryResult { fields: [], rows: [], counters: counters, plan_summary: "CreateIndex", wal_ops: ops }
+        }
+        .DropIndex { name, if_exists } => {
+            store.schema.drop_index(name, if_exists)?
+            counters.indexes_removed += 1
+            ops.push(.DropIndex { name: name })
+            QueryResult { fields: [], rows: [], counters: counters, plan_summary: "DropIndex", wal_ops: ops }
+        }
+        .CreateConstraint { def, if_not_exists } => {
+            store.schema.add_constraint(def.clone(), if_not_exists)?
+            counters.constraints_added += 1
+            ops.push(.CreateConstraint { def: def })
+            QueryResult { fields: [], rows: [], counters: counters, plan_summary: "CreateConstraint", wal_ops: ops }
+        }
+        .DropConstraint { name, if_exists } => {
+            store.schema.drop_constraint(name, if_exists)?
+            counters.constraints_removed += 1
+            ops.push(.DropConstraint { name: name })
+            QueryResult { fields: [], rows: [], counters: counters, plan_summary: "DropConstraint", wal_ops: ops }
+        }
+        .Query { explain, parts, union_all } => {
+            if explain {
+                let plan_desc = "ProduceResults -> LogicalPlan(parts=${parts.len()}, union_all=$union_all)"
+                return QueryResult {
+                    fields: ["plan"],
+                    rows: [[.Str(plan_desc.clone())]],
+                    counters: counters,
+                    plan_summary: plan_desc,
+                    wal_ops: [],
+                }
+            }
+            let fields: Vec<str> = []
+            let all_rows: Vec<Vec<CypherValue>> = []
+            for part in parts {
+                let res = exec_clauses(mut store, part, params, mut counters, mut ops)?
+                if fields.is_empty() {
+                    fields = res.0
+                }
+                for row in res.1 {
+                    if !union_all && parts.len() > 1 {
+                        let dup = false
+                        for ex in all_rows {
+                            if ex.len() == row.len() {
+                                let same = true
+                                for k in 0..ex.len() {
+                                    if cypher_cmp(ex[k], row[k]) != .Equal { same = false; break }
+                                }
+                                if same { dup = true; break }
+                            }
+                        }
+                        if dup { continue }
+                    }
+                    all_rows.push(row.clone())
+                }
+            }
+            QueryResult {
+                fields: fields,
+                rows: all_rows,
+                counters: counters,
+                plan_summary: "ProduceResults",
+                wal_ops: ops,
+            }
+        }
+    }
+}

@@ -1,0 +1,183 @@
+namespace neo4blood.adapters
+
+test "TC-WAL-001 binary WAL framing, CRC32 check, and torn-tail recovery on MemFs" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = DatabaseEngine.open("/memdb", "neo4j")?
+        let _ = db.execute_autocommit("CREATE (:Person {name: 'Alice', age: 30})", [])?
+        let _ = db.execute_autocommit("CREATE (:Person {name: 'Bob', age: 25})", [])?
+        assert db.store.live_node_count() == 2
+
+        // Simulate power-loss torn tail appended to WAL file
+        let wpath = "/memdb/neo4j.transaction.db"
+        let corrupted = std.sys.Fs.read(wpath)?
+        corrupted.push(78) // 'N'
+        corrupted.push(52) // '4'
+        corrupted.push(66) // 'B'
+        corrupted.push(76) // 'L'
+        corrupted.push(0)
+        corrupted.push(1)
+        corrupted.push(99) // truncated header
+        std.sys.Fs.write(wpath, corrupted)?
+
+        // Re-open must recover both valid transactions and truncate torn tail
+        let recovered = DatabaseEngine.open("/memdb", "neo4j")?
+        assert recovered.store.live_node_count() == 2
+        let q = recovered.execute_autocommit("MATCH (p:Person) RETURN p.name AS n ORDER BY n", [])?
+        assert q.rows == [[.Str("Alice")], [.Str("Bob")]]
+    }
+}
+
+test "TC-WAL-002 CRC32 bit flip corruption is rejected safely" {
+    let ops: Vec<neo4blood.core.WalOp> = [
+        .CreateNode { id: 0, labels: ["Tag"], props: [neo4blood.core.PropEntry { key: "k", value: .Int(42) }] },
+    ]
+    let bytes = wal_encode_record(1, 1000, ops)
+    let ok_dec = wal_decode_stream(bytes.clone())
+    assert ok_dec.0.len() == 1
+    assert ok_dec.1 == bytes.len()
+
+    // Flip a bit in the payload
+    let flipped = bytes.clone()
+    flipped[bytes.len() - 6] = flipped[bytes.len() - 6] ^ 0xFF
+    let bad_dec = wal_decode_stream(flipped)
+    assert bad_dec.0.is_empty()
+}
+
+test "TC-PROP-WAL-001 shrinking property test for WAL record round-trip" (seed: u64, mut t: std.Tape) {
+    let tx_id = t.pick(10000) + 1
+    let ts = t.pick(1000000)
+    let val_num = (t.pick(500).to_i64()) - 250
+    let ops: Vec<neo4blood.core.WalOp> = [
+        .CreateNode {
+            id: 0,
+            labels: ["Node"],
+            props: [neo4blood.core.PropEntry { key: "v", value: .Int(val_num) }],
+        },
+    ]
+    let enc = wal_encode_record(tx_id, ts, ops.clone())
+    let dec = wal_decode_stream(enc)
+    assert dec.0.len() == 1
+    assert dec.0[0].tx_id == tx_id
+    assert dec.0[0].timestamp_ms == ts
+    assert dec.0[0].ops == ops
+}
+
+test "TC-TX-001 explicit BEGIN/ROLLBACK isolation, COMMIT durability, and checkpoint" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let db = DatabaseEngine.open("/txdb", "neo4j")?
+        let _ = db.execute_autocommit("CREATE CONSTRAINT u_p IF NOT EXISTS FOR (p:Person) REQUIRE p.name IS UNIQUE", [])?
+        let _ = db.execute_autocommit("CREATE (:Person {name: 'Base'})", [])?
+
+        // Explicit rollback discards uncommitted writes
+        db.begin_tx()?
+        let _ = db.exec_in_tx("CREATE (:Person {name: 'Temp'})", [])?
+        db.rollback_tx()
+        assert db.store.live_node_count() == 1
+
+        // Explicit commit persists atomically
+        db.begin_tx()?
+        let _ = db.exec_in_tx("CREATE (:Person {name: 'Committed'})", [])?
+        let _ = db.commit_tx()?
+        assert db.store.live_node_count() == 2
+
+        // Auto-commit rollback on constraint violation leaves committed state untouched
+        let bad = try db.execute_autocommit("CREATE (:Person {name: 'Committed'})", [])
+        assert bad.is_err()
+        assert db.store.live_node_count() == 2
+
+        // Checkpoint + post-checkpoint write + restart recovery
+        db.checkpoint()?
+        let _ = db.execute_autocommit("CREATE (:Person {name: 'AfterSnap'})", [])?
+        let reopened = DatabaseEngine.open("/txdb", "neo4j")?
+        assert reopened.store.live_node_count() == 3
+    }
+}
+
+// Formal finite state-machine model check (pkg/verify) for ACID WAL transaction safety
+@derive(Copy, Eq, Hash, Show)
+struct TxModelState {
+    committed: u8,
+    wal_durable: u8,
+    tx_open: bool,
+    staged: u8,
+}
+
+@derive(Copy, Eq, Show)
+enum TxAction {
+    Begin,
+    StageWrite,
+    Commit,
+    Rollback,
+    CrashRecover,
+}
+
+@derive(Copy)
+struct TxModel {
+    max_writes: u8,
+}
+
+impl verify.Model<TxModelState, TxAction> for TxModel {
+    fn init(_m: TxModel, mut out: Vec<TxModelState>) {
+        out.push(TxModelState { committed: 0, wal_durable: 0, tx_open: false, staged: 0 })
+    }
+
+    fn actions(m: TxModel, s: TxModelState, mut out: Vec<TxAction>) {
+        if !s.tx_open {
+            out.push(.Begin)
+        } else {
+            if s.committed + s.staged < m.max_writes {
+                out.push(.StageWrite)
+            }
+            out.push(.Commit)
+            out.push(.Rollback)
+        }
+        out.push(.CrashRecover)
+    }
+
+    fn step(m: TxModel, s: TxModelState, a: TxAction) -> Option<TxModelState> {
+        match a {
+            .Begin => {
+                if s.tx_open { .None } else {
+                    .Some(TxModelState { committed: s.committed, wal_durable: s.wal_durable, tx_open: true, staged: 0 })
+                }
+            }
+            .StageWrite => {
+                if !s.tx_open || s.committed + s.staged >= m.max_writes { .None } else {
+                    .Some(TxModelState { committed: s.committed, wal_durable: s.wal_durable, tx_open: true, staged: s.staged + 1 })
+                }
+            }
+            .Commit => {
+                if !s.tx_open { .None } else {
+                    let next_c = s.committed + s.staged
+                    // WAL is written durably before committed state advances
+                    .Some(TxModelState { committed: next_c, wal_durable: next_c, tx_open: false, staged: 0 })
+                }
+            }
+            .Rollback => {
+                if !s.tx_open { .None } else {
+                    .Some(TxModelState { committed: s.committed, wal_durable: s.wal_durable, tx_open: false, staged: 0 })
+                }
+            }
+            .CrashRecover => {
+                // Recovery always restores exactly wal_durable and drops any uncommitted staged writes
+                .Some(TxModelState { committed: s.wal_durable, wal_durable: s.wal_durable, tx_open: false, staged: 0 })
+            }
+        }
+    }
+
+    fn check(_m: TxModel, s: TxModelState, mut broken: Vec<verify.FailureId>) {
+        // Invariant 1: Committed state NEVER diverges from WAL durability
+        if s.committed != s.wal_durable {
+            broken.push(verify.FailureId.invariant("tx_wal", .Custom("committed_diverges_from_wal")))
+        }
+        // Invariant 2: No staged writes exist outside an open transaction
+        if !s.tx_open && s.staged != 0 {
+            broken.push(verify.FailureId.invariant("tx_wal", .Custom("staged_outside_tx")))
+        }
+    }
+}
+
+test "TC-MODEL-TX-001 pkg/verify proves ACID WAL atomicity and crash recovery" {
+    let sp = verify.spec<TxModel, TxModelState, TxAction>(TxModel { max_writes: 4 })
+    let _ = sp.explore(verify.ExploreOptions {})
+}

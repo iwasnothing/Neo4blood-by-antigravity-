@@ -1,0 +1,441 @@
+namespace neo4blood.adapters
+
+@derive(Eq, Show)
+pub struct WalRecord {
+    pub tx_id: u64,
+    pub timestamp_ms: u64,
+    pub ops: Vec<neo4blood.core.WalOp>,
+}
+
+pub fn crc32_ieee(bytes: [u8]) -> u32 {
+    let crc: u32 = 0xFFFF_FFFF
+    for b in bytes {
+        crc = crc ^ b.to_u32()
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc = crc >> 1
+            }
+        }
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+priv fn push_str_len(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u32_be(s.len().to_u32())
+    buf.push_str(s)
+}
+
+priv fn push_i64_be(mut buf: std.bytes.Bytes, v: i64) {
+    buf.push_u64_be(v.to_u64())
+}
+
+priv fn push_value(mut buf: std.bytes.Bytes, v: neo4blood.core.CypherValue) {
+    match v {
+        .Null => buf.push_byte(0)
+        .Bool(b) => {
+            buf.push_byte(1)
+            buf.push_byte(if b { 1 } else { 0 })
+        }
+        .Int(n) => {
+            buf.push_byte(2)
+            push_i64_be(mut buf, n)
+        }
+        .Float(f) => {
+            buf.push_byte(3)
+            push_str_len(mut buf, "$f")
+        }
+        .Str(s) => {
+            buf.push_byte(4)
+            push_str_len(mut buf, s)
+        }
+        .Bytes(bs) => {
+            buf.push_byte(5)
+            buf.push_u32_be(bs.len().to_u32())
+            buf.push_bytes(bs.view_of())
+        }
+        .List(xs) => {
+            buf.push_byte(6)
+            buf.push_u32_be(xs.len().to_u32())
+            for x in xs { push_value(mut buf, x) }
+        }
+        .Map(ps) => {
+            buf.push_byte(7)
+            buf.push_u32_be(ps.len().to_u32())
+            for p in ps {
+                push_str_len(mut buf, p.key)
+                push_value(mut buf, p.value)
+            }
+        }
+        _ => buf.push_byte(0)
+    }
+}
+
+priv fn push_props(mut buf: std.bytes.Bytes, props: Vec<neo4blood.core.PropEntry>) {
+    buf.push_u32_be(props.len().to_u32())
+    for p in props {
+        push_str_len(mut buf, p.key)
+        push_value(mut buf, p.value)
+    }
+}
+
+priv fn push_wal_op(mut buf: std.bytes.Bytes, op: neo4blood.core.WalOp) {
+    match op {
+        .CreateNode { id, labels, props } => {
+            buf.push_byte(1)
+            push_i64_be(mut buf, id)
+            buf.push_u32_be(labels.len().to_u32())
+            for l in labels { push_str_len(mut buf, l) }
+            push_props(mut buf, props)
+        }
+        .DeleteNode { id } => {
+            buf.push_byte(2)
+            push_i64_be(mut buf, id)
+        }
+        .SetNodeProp { id, key, value } => {
+            buf.push_byte(3)
+            push_i64_be(mut buf, id)
+            push_str_len(mut buf, key)
+            push_value(mut buf, value)
+        }
+        .AddNodeLabel { id, label } => {
+            buf.push_byte(4)
+            push_i64_be(mut buf, id)
+            push_str_len(mut buf, label)
+        }
+        .RemoveNodeLabel { id, label } => {
+            buf.push_byte(5)
+            push_i64_be(mut buf, id)
+            push_str_len(mut buf, label)
+        }
+        .CreateRel { id, rel_type, start_id, end_id, props } => {
+            buf.push_byte(6)
+            push_i64_be(mut buf, id)
+            push_str_len(mut buf, rel_type)
+            push_i64_be(mut buf, start_id)
+            push_i64_be(mut buf, end_id)
+            push_props(mut buf, props)
+        }
+        .DeleteRel { id } => {
+            buf.push_byte(7)
+            push_i64_be(mut buf, id)
+        }
+        .SetRelProp { id, key, value } => {
+            buf.push_byte(8)
+            push_i64_be(mut buf, id)
+            push_str_len(mut buf, key)
+            push_value(mut buf, value)
+        }
+        .CreateIndex { def } => {
+            buf.push_byte(9)
+            push_str_len(mut buf, def.name)
+            push_str_len(mut buf, def.label)
+            push_str_len(mut buf, def.property_key)
+        }
+        .DropIndex { name } => {
+            buf.push_byte(10)
+            push_str_len(mut buf, name)
+        }
+        .CreateConstraint { def } => {
+            buf.push_byte(11)
+            push_str_len(mut buf, def.name)
+            let k: u8 = match def.kind {
+                .NodePropertyUniqueness => 1
+                .NodePropertyExistence => 2
+                .RelPropertyExistence => 3
+            }
+            buf.push_byte(k)
+            push_str_len(mut buf, def.entity_token)
+            push_str_len(mut buf, def.property_key)
+        }
+        .DropConstraint { name } => {
+            buf.push_byte(12)
+            push_str_len(mut buf, name)
+        }
+    }
+}
+
+pub fn wal_encode_record(tx_id: u64, timestamp_ms: u64, ops: Vec<neo4blood.core.WalOp>) -> Vec<u8> {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_be(ops.len().to_u32())
+    for op in ops {
+        push_wal_op(mut payload, op)
+    }
+    let rec = std.bytes.Bytes.with_capacity(26 + payload.len() + 4)
+    rec.push_str("N4BL")
+    rec.push_u16_be(1)
+    rec.push_u64_be(tx_id)
+    rec.push_u64_be(timestamp_ms)
+    rec.push_u32_be(payload.len().to_u32())
+    rec.push_bytes(payload.view_of())
+    let crc = crc32_ieee(rec.view_of())
+    rec.push_u32_be(crc)
+    std.bytes.Bytes.into_vec(move rec)
+}
+
+priv struct BinCursor {
+    data: Vec<u8>,
+    pos: u64,
+}
+
+priv fn BinCursor.rem(c: BinCursor) -> u64 {
+    if c.pos <= c.data.len() { c.data.len() - c.pos } else { 0 }
+}
+
+priv fn BinCursor.read_u8(mut c: BinCursor) -> Option<u8> {
+    if c.rem() < 1 { return .None }
+    let v = c.data[c.pos]
+    c.pos += 1
+    .Some(v)
+}
+
+priv fn BinCursor.read_u16_be(mut c: BinCursor) -> Option<u16> {
+    if c.rem() < 2 { return .None }
+    let a = c.data[c.pos].to_u16()
+    let b = c.data[c.pos + 1].to_u16()
+    c.pos += 2
+    .Some((a << 8) | b)
+}
+
+priv fn BinCursor.read_u32_be(mut c: BinCursor) -> Option<u32> {
+    if c.rem() < 4 { return .None }
+    let v = (c.data[c.pos].to_u32() << 24)
+        | (c.data[c.pos + 1].to_u32() << 16)
+        | (c.data[c.pos + 2].to_u32() << 8)
+        | c.data[c.pos + 3].to_u32()
+    c.pos += 4
+    .Some(v)
+}
+
+priv fn BinCursor.read_u64_be(mut c: BinCursor) -> Option<u64> {
+    if c.rem() < 8 { return .None }
+    let hi = c.read_u32_be()?.to_u64()
+    let lo = c.read_u32_be()?.to_u64()
+    .Some((hi << 32) | lo)
+}
+
+priv fn BinCursor.read_i64_be(mut c: BinCursor) -> Option<i64> {
+    let u = c.read_u64_be()?
+    .Some(u.to_i64())
+}
+
+priv fn BinCursor.read_str(mut c: BinCursor) -> Option<str> {
+    let len = c.read_u32_be()?.to_u64()
+    if c.rem() < len { return .None }
+    let sl = c.data.slice(c.pos, c.pos + len)
+    c.pos += len
+    let parsed: Option<str> = try std.text.from_utf8(sl)
+    parsed
+}
+
+priv fn BinCursor.read_value(mut c: BinCursor) -> Option<neo4blood.core.CypherValue> {
+    let tag = c.read_u8()?
+    if tag == 0 { return .Some(.Null) }
+    if tag == 1 {
+        let b = c.read_u8()?
+        return .Some(.Bool(b != 0))
+    }
+    if tag == 2 {
+        let n = c.read_i64_be()?
+        return .Some(.Int(n))
+    }
+    if tag == 3 {
+        let s = c.read_str()?
+        let f_opt: Option<f64> = try std.num.parse_f64(s)
+        return .Some(.Float(f_opt?))
+    }
+    if tag == 4 {
+        let s = c.read_str()?
+        return .Some(.Str(s))
+    }
+    if tag == 5 {
+        let len = c.read_u32_be()?.to_u64()
+        if c.rem() < len { return .None }
+        let bs = c.data.slice(c.pos, c.pos + len)
+        c.pos += len
+        return .Some(.Bytes(bs))
+    }
+    if tag == 6 {
+        let cnt = c.read_u32_be()?.to_u64()
+        let xs: Vec<neo4blood.core.CypherValue> = []
+        for _ in 0..cnt {
+            xs.push(c.read_value()?)
+        }
+        return .Some(.List(xs))
+    }
+    if tag == 7 {
+        let cnt = c.read_u32_be()?.to_u64()
+        let ps: Vec<neo4blood.core.PropEntry> = []
+        for _ in 0..cnt {
+            let k = c.read_str()?
+            let v = c.read_value()?
+            ps.push(neo4blood.core.PropEntry { key: k, value: move v })
+        }
+        return .Some(.Map(ps))
+    }
+    .None
+}
+
+priv fn BinCursor.read_props(mut c: BinCursor) -> Option<Vec<neo4blood.core.PropEntry>> {
+    let cnt = c.read_u32_be()?.to_u64()
+    let ps: Vec<neo4blood.core.PropEntry> = []
+    for _ in 0..cnt {
+        let k = c.read_str()?
+        let v = c.read_value()?
+        ps.push(neo4blood.core.PropEntry { key: k, value: move v })
+    }
+    .Some(ps)
+}
+
+priv fn BinCursor.read_wal_op(mut c: BinCursor) -> Option<neo4blood.core.WalOp> {
+    let tag = c.read_u8()?
+    if tag == 1 {
+        let id = c.read_i64_be()?
+        let lcnt = c.read_u32_be()?.to_u64()
+        let labels: Vec<str> = []
+        for _ in 0..lcnt { labels.push(c.read_str()?) }
+        let props = c.read_props()?
+        return .Some(.CreateNode { id: id, labels: labels, props: props })
+    }
+    if tag == 2 {
+        return .Some(.DeleteNode { id: c.read_i64_be()? })
+    }
+    if tag == 3 {
+        let id = c.read_i64_be()?
+        let key = c.read_str()?
+        let val = c.read_value()?
+        return .Some(.SetNodeProp { id: id, key: key, value: move val })
+    }
+    if tag == 4 {
+        let id = c.read_i64_be()?
+        let lbl = c.read_str()?
+        return .Some(.AddNodeLabel { id: id, label: lbl })
+    }
+    if tag == 5 {
+        let id = c.read_i64_be()?
+        let lbl = c.read_str()?
+        return .Some(.RemoveNodeLabel { id: id, label: lbl })
+    }
+    if tag == 6 {
+        let id = c.read_i64_be()?
+        let rt = c.read_str()?
+        let sid = c.read_i64_be()?
+        let eid = c.read_i64_be()?
+        let props = c.read_props()?
+        return .Some(.CreateRel { id: id, rel_type: rt, start_id: sid, end_id: eid, props: props })
+    }
+    if tag == 7 {
+        return .Some(.DeleteRel { id: c.read_i64_be()? })
+    }
+    if tag == 8 {
+        let id = c.read_i64_be()?
+        let key = c.read_str()?
+        let val = c.read_value()?
+        return .Some(.SetRelProp { id: id, key: key, value: move val })
+    }
+    if tag == 9 {
+        let name = c.read_str()?
+        let label = c.read_str()?
+        let prop = c.read_str()?
+        return .Some(.CreateIndex { def: neo4blood.core.IndexDef { name: name, label: label, property_key: prop } })
+    }
+    if tag == 10 {
+        return .Some(.DropIndex { name: c.read_str()? })
+    }
+    if tag == 11 {
+        let name = c.read_str()?
+        let kb = c.read_u8()?
+        let kind: neo4blood.core.ConstraintKind = if kb == 1 {
+            .NodePropertyUniqueness
+        } else if kb == 2 {
+            .NodePropertyExistence
+        } else {
+            .RelPropertyExistence
+        }
+        let ent = c.read_str()?
+        let prop = c.read_str()?
+        return .Some(.CreateConstraint { def: neo4blood.core.ConstraintDef { name: name, kind: kind, entity_token: ent, property_key: prop } })
+    }
+    if tag == 12 {
+        return .Some(.DropConstraint { name: c.read_str()? })
+    }
+    .None
+}
+
+pub fn wal_decode_stream(raw: Vec<u8>) -> (Vec<WalRecord>, u64) {
+    let records: Vec<WalRecord> = []
+    let valid_end: u64 = 0
+    let c = BinCursor { data: raw.clone(), pos: 0 }
+    while c.rem() >= 30 {
+        let rec_start = c.pos
+        let b0 = c.read_u8() ?? 0
+        let b1 = c.read_u8() ?? 0
+        let b2 = c.read_u8() ?? 0
+        let b3 = c.read_u8() ?? 0
+        if b0 != 78 || b1 != 52 || b2 != 66 || b3 != 76 {
+            break
+        }
+        let .Some(ver) = c.read_u16_be() else { break }
+        if ver != 1 { break }
+        let .Some(tx_id) = c.read_u64_be() else { break }
+        let .Some(ts) = c.read_u64_be() else { break }
+        let .Some(plen) = c.read_u32_be() else { break }
+        let plen64 = plen.to_u64()
+        if c.rem() < plen64 + 4 {
+            break
+        }
+        let body_end = c.pos + plen64
+        let body_slice = c.data.slice(rec_start, body_end)
+        let computed_crc = crc32_ieee(body_slice.view_of())
+        let payload_bytes = c.data.slice(c.pos, body_end)
+        c.pos = body_end
+        let .Some(stored_crc) = c.read_u32_be() else { break }
+        if computed_crc != stored_crc {
+            break
+        }
+        let pc = BinCursor { data: payload_bytes, pos: 0 }
+        let .Some(op_cnt) = pc.read_u32_be() else { break }
+        let ops: Vec<neo4blood.core.WalOp> = []
+        let ok = true
+        for _ in 0..op_cnt.to_u64() {
+            if pc.read_wal_op() is .Some(op) {
+                ops.push(move op)
+            } else {
+                ok = false
+                break
+            }
+        }
+        if !ok { break }
+        records.push(WalRecord { tx_id: tx_id, timestamp_ms: ts, ops: ops })
+        valid_end = c.pos
+    }
+    (records, valid_end)
+}
+
+pub fn store_to_snapshot_ops(s: neo4blood.core.GraphStore) -> Vec<neo4blood.core.WalOp> {
+    let ops: Vec<neo4blood.core.WalOp> = []
+    for idx in s.schema.indexes {
+        ops.push(.CreateIndex { def: idx.clone() })
+    }
+    for con in s.schema.constraints {
+        ops.push(.CreateConstraint { def: con.clone() })
+    }
+    for n in s.nodes {
+        if n.alive {
+            ops.push(.CreateNode { id: n.id, labels: n.labels.clone(), props: n.props.clone() })
+        }
+    }
+    for r in s.rels {
+        if r.alive {
+            ops.push(.CreateRel {
+                id: r.id,
+                rel_type: r.rel_type.clone(),
+                start_id: r.start_id,
+                end_id: r.end_id,
+                props: r.props.clone(),
+            })
+        }
+    }
+    ops
+}

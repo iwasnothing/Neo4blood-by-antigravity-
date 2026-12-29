@@ -1,0 +1,24 @@
+{
+  "upstream_repo": "https://github.com/neo4j/neo4j",
+  "branch": "release/2026.11",
+  "commit_sha": "60ecacb5367523cd13217e86342047e25c557632",
+  "project_version": "2026.11.0",
+  "license": "GPL-3.0-or-later",
+  "build_tool": "maven",
+  "jdk_version": "21.0.13",
+  "primary_framework": "Plain JDK + Netty (Bolt) + Jetty (HTTP) + ANTLR4/Scala (Cypher) + LifeSupport/ServiceLoader",
+  "target_language": "blood",
+  "blood_compiler_version": "0.0.26 (#9278c48e, store vintage #33f2e756)",
+  "graphify_version": "0.9.137",
+  "extracted_at_utc": "2026-12-29T07:18:43Z",
+  "local_clone_path": "/home/antigravity/upstream/neo4j",
+  "graph_metrics": {
+    "files_indexed": 6422,
+    "nodes": 106236,
+    "edges": 343810,
+    "communities": 1912,
+    "extracted_ratio": 0.86,
+    "inferred_ratio": 0.14,
+    "ambiguous_ratio": 0.0
+  }
+}

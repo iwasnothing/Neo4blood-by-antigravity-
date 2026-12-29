@@ -1,0 +1,188 @@
+namespace neo4blood.adapters
+
+@derive(Eq, Show)
+pub struct DatabaseEngine {
+    pub data_dir: str,
+    pub db_name: str,
+    pub store: neo4blood.core.GraphStore,
+    pub wal_cache: Vec<u8>,
+    pub tx_workspace: Option<neo4blood.core.GraphStore>,
+    pub tx_ops: Vec<neo4blood.core.WalOp>,
+}
+
+priv fn wal_file_path(data_dir: str, db_name: str) -> str {
+    std.path.join(data_dir, "$db_name.transaction.db")
+}
+
+priv fn snap_file_path(data_dir: str, db_name: str) -> str {
+    std.path.join(data_dir, "$db_name.snapshot.db")
+}
+
+pub fn DatabaseEngine.open(data_dir: str, db_name: str) -> DatabaseEngine needs { std.sys.Fs } fails { neo4blood.core.NeoError } {
+    std.sys.Fs.make_dir_all(data_dir) catch {
+        e => fail neo4blood.core.NeoError.storage("Failed to create data directory '$data_dir': $e")
+    }
+    let store = neo4blood.core.GraphStore.new()
+    let spath = snap_file_path(data_dir, db_name)
+    let has_snap = std.sys.Fs.exists(spath) ?? false
+    if has_snap {
+        let sbytes = std.sys.Fs.read(spath) catch {
+            e => fail neo4blood.core.NeoError.storage("Failed to read snapshot '$spath': $e")
+        }
+        let decoded = wal_decode_stream(sbytes)
+        for rec in decoded.0 {
+            for op in rec.ops {
+                store.apply_wal_op(op)?
+            }
+            if rec.tx_id > store.last_tx_id {
+                store.last_tx_id = rec.tx_id
+            }
+        }
+    }
+    let wpath = wal_file_path(data_dir, db_name)
+    let wal_cache: Vec<u8> = []
+    let has_wal = std.sys.Fs.exists(wpath) ?? false
+    if has_wal {
+        let wbytes = std.sys.Fs.read(wpath) catch {
+            e => fail neo4blood.core.NeoError.storage("Failed to read WAL '$wpath': $e")
+        }
+        let decoded = wal_decode_stream(wbytes.clone())
+        let valid_len = decoded.1
+        for rec in decoded.0 {
+            if rec.tx_id > store.last_tx_id {
+                for op in rec.ops {
+                    store.apply_wal_op(op)?
+                }
+                store.last_tx_id = rec.tx_id
+            }
+        }
+        wal_cache = wbytes.slice(0, valid_len)
+        // Truncate torn tail safely on recovery if needed
+        if valid_len < wbytes.len() {
+            std.sys.Fs.write(wpath, wal_cache.clone()) catch {
+                e => fail neo4blood.core.NeoError.storage("Failed to repair torn WAL tail: $e")
+            }
+        }
+    }
+    DatabaseEngine {
+        data_dir: data_dir.clone(),
+        db_name: db_name.clone(),
+        store: store,
+        wal_cache: wal_cache,
+        tx_workspace: .None,
+        tx_ops: [],
+    }
+}
+
+priv fn DatabaseEngine.persist_ops(mut db: DatabaseEngine, ops: Vec<neo4blood.core.WalOp>) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { neo4blood.core.NeoError } {
+    if ops.is_empty() {
+        return db.store.last_tx_id
+    }
+    let next_tx = db.store.last_tx_id + 1
+    let ts_ms = std.sys.Clock.now() / 1_000_000
+    let frame = wal_encode_record(next_tx, ts_ms, ops)
+    let next_wal = db.wal_cache.clone()
+    for b in frame {
+        next_wal.push(b)
+    }
+    let wpath = wal_file_path(db.data_dir, db.db_name)
+    std.sys.Fs.write(wpath, next_wal.clone()) catch {
+        e => fail neo4blood.core.NeoError.tx("WAL write failed for tx $next_tx: $e")
+    }
+    db.wal_cache = move next_wal
+    next_tx
+}
+
+pub fn DatabaseEngine.execute_autocommit(
+    mut db: DatabaseEngine,
+    statement: str,
+    params: Vec<neo4blood.core.PropEntry>,
+) -> neo4blood.core.QueryResult needs { std.sys.Fs, std.sys.Clock } fails { neo4blood.core.NeoError } {
+    let working = db.store.clone()
+    let res = neo4blood.core.execute_cypher(mut working, statement, params)?
+    if !res.wal_ops.is_empty() {
+        let tx_id = db.persist_ops(res.wal_ops.clone())?
+        working.last_tx_id = tx_id
+        db.store = move working
+    }
+    res
+}
+
+pub fn DatabaseEngine.begin_tx(mut db: DatabaseEngine) fails { neo4blood.core.NeoError } {
+    if db.tx_workspace is .Some(_) {
+        fail neo4blood.core.NeoError.tx("A transaction is already open on this connection")
+    }
+    db.tx_workspace = .Some(db.store.clone())
+    db.tx_ops.clear()
+}
+
+pub fn DatabaseEngine.exec_in_tx(
+    mut db: DatabaseEngine,
+    statement: str,
+    params: Vec<neo4blood.core.PropEntry>,
+) -> neo4blood.core.QueryResult fails { neo4blood.core.NeoError } {
+    let .Some(ws) = db.tx_workspace.clone() else {
+        fail neo4blood.core.NeoError.tx("No active transaction")
+    }
+    let working = ws.clone()
+    let res = neo4blood.core.execute_cypher(mut working, statement, params)?
+    for op in res.wal_ops {
+        db.tx_ops.push(op.clone())
+    }
+    db.tx_workspace = .Some(working)
+    res
+}
+
+pub fn DatabaseEngine.commit_tx(mut db: DatabaseEngine) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { neo4blood.core.NeoError } {
+    let .Some(ws) = db.tx_workspace.clone() else {
+        fail neo4blood.core.NeoError.tx("No active transaction to commit")
+    }
+    let ops = db.tx_ops.clone()
+    let tx_id = db.persist_ops(ops)?
+    let committed = ws
+    committed.last_tx_id = tx_id
+    db.store = move committed
+    db.tx_workspace = .None
+    db.tx_ops.clear()
+    tx_id
+}
+
+pub fn DatabaseEngine.rollback_tx(mut db: DatabaseEngine) {
+    db.tx_workspace = .None
+    db.tx_ops.clear()
+}
+
+pub fn DatabaseEngine.checkpoint(mut db: DatabaseEngine) needs { std.sys.Fs, std.sys.Clock } fails { neo4blood.core.NeoError } {
+    let snap_ops = store_to_snapshot_ops(db.store)
+    let ts_ms = std.sys.Clock.now() / 1_000_000
+    let frame = wal_encode_record(db.store.last_tx_id, ts_ms, snap_ops)
+    let spath = snap_file_path(db.data_dir, db.db_name)
+    std.sys.Fs.write(spath, frame) catch {
+        e => fail neo4blood.core.NeoError.storage("Snapshot checkpoint write failed: $e")
+    }
+    let wpath = wal_file_path(db.data_dir, db.db_name)
+    std.sys.Fs.write(wpath, []) catch {
+        e => fail neo4blood.core.NeoError.storage("WAL reset after checkpoint failed: $e")
+    }
+    db.wal_cache.clear()
+}
+
+pub fn DatabaseEngine.seed_movies(mut db: DatabaseEngine) -> neo4blood.core.QueryCounters needs { std.sys.Fs, std.sys.Clock } fails { neo4blood.core.NeoError } {
+    let total = neo4blood.core.QueryCounters {}
+    db.begin_tx()?
+    for stmt in neo4blood.core.sample_movies_statements() {
+        let res = db.exec_in_tx(stmt, []) catch {
+            e => {
+                db.rollback_tx()
+                fail e
+            }
+        }
+        total.nodes_created += res.counters.nodes_created
+        total.relationships_created += res.counters.relationships_created
+        total.properties_set += res.counters.properties_set
+        total.labels_added += res.counters.labels_added
+        total.constraints_added += res.counters.constraints_added
+    }
+    let _ = db.commit_tx()?
+    total
+}

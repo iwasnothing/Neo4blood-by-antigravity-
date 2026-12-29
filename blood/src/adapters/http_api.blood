@@ -1,0 +1,441 @@
+namespace neo4blood.adapters
+
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub auth_header: Option<str>,
+    pub body: str,
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16,
+    pub reason: str,
+    pub content_type: str,
+    pub body: str,
+}
+
+// Lightweight recursive-descent JSON parser -> CypherValue for HTTP Query API & Explorer JSON payloads
+priv struct JsonParser {
+    src: str,
+    pos: u64,
+}
+
+priv fn JsonParser.skip_ws(mut p: JsonParser) {
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn JsonParser.parse_str(mut p: JsonParser) -> str fails { neo4blood.core.NeoError } {
+    p.skip_ws()
+    if p.pos >= p.src.len() || p.src.byte(p.pos) != 34 {
+        fail neo4blood.core.NeoError.invalid_arg("Expected JSON string")
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.new()
+    while p.pos < p.src.len() {
+        let b = p.src.byte(p.pos)
+        if b == 34 {
+            p.pos += 1
+            return out.to_str() catch { _ => fail neo4blood.core.NeoError.invalid_arg("Invalid UTF-8 in JSON string") }
+        }
+        if b == 92 && p.pos + 1 < p.src.len() {
+            let nxt = p.src.byte(p.pos + 1)
+            if nxt == 110 { out.push_byte(10); p.pos += 2 }
+            else if nxt == 114 { out.push_byte(13); p.pos += 2 }
+            else if nxt == 116 { out.push_byte(9); p.pos += 2 }
+            else if nxt == 34 { out.push_byte(34); p.pos += 2 }
+            else if nxt == 92 { out.push_byte(92); p.pos += 2 }
+            else if nxt == 47 { out.push_byte(47); p.pos += 2 }
+            else { out.push_byte(nxt); p.pos += 2 }
+        } else {
+            out.push_byte(b)
+            p.pos += 1
+        }
+    }
+    fail neo4blood.core.NeoError.invalid_arg("Unterminated JSON string")
+}
+
+priv fn JsonParser.parse_val(mut p: JsonParser) -> neo4blood.core.CypherValue fails { neo4blood.core.NeoError } {
+    p.skip_ws()
+    if p.pos >= p.src.len() {
+        fail neo4blood.core.NeoError.invalid_arg("Unexpected EOF in JSON")
+    }
+    let b = p.src.byte(p.pos)
+    if b == 34 {
+        return .Str(p.parse_str()?)
+    }
+    if b == 123 {
+        p.pos += 1
+        p.skip_ws()
+        let entries: Vec<neo4blood.core.PropEntry> = []
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 125 {
+            p.pos += 1
+            return .Map(entries)
+        }
+        while true {
+            let k = p.parse_str()?
+            p.skip_ws()
+            if p.pos >= p.src.len() || p.src.byte(p.pos) != 58 {
+                fail neo4blood.core.NeoError.invalid_arg("Expected ':' in JSON object")
+            }
+            p.pos += 1
+            let v = p.parse_val()?
+            entries.push(neo4blood.core.PropEntry { key: k, value: move v })
+            p.skip_ws()
+            if p.pos < p.src.len() && p.src.byte(p.pos) == 44 {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        p.skip_ws()
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != 125 {
+            fail neo4blood.core.NeoError.invalid_arg("Expected '}' to close JSON object")
+        }
+        p.pos += 1
+        return .Map(entries)
+    }
+    if b == 91 {
+        p.pos += 1
+        p.skip_ws()
+        let xs: Vec<neo4blood.core.CypherValue> = []
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 93 {
+            p.pos += 1
+            return .List(xs)
+        }
+        while true {
+            xs.push(p.parse_val()?)
+            p.skip_ws()
+            if p.pos < p.src.len() && p.src.byte(p.pos) == 44 {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        p.skip_ws()
+        if p.pos >= p.src.len() || p.src.byte(p.pos) != 93 {
+            fail neo4blood.core.NeoError.invalid_arg("Expected ']' to close JSON array")
+        }
+        p.pos += 1
+        return .List(xs)
+    }
+    if p.pos + 4 <= p.src.len() && p.src[p.pos..(p.pos + 4)] == "true" {
+        p.pos += 4
+        return .Bool(true)
+    }
+    if p.pos + 5 <= p.src.len() && p.src[p.pos..(p.pos + 5)] == "false" {
+        p.pos += 5
+        return .Bool(false)
+    }
+    if p.pos + 4 <= p.src.len() && p.src[p.pos..(p.pos + 4)] == "null" {
+        p.pos += 4
+        return .Null
+    }
+    // Number
+    let start = p.pos
+    let is_float = false
+    if p.src.byte(p.pos) == 45 { p.pos += 1 }
+    while p.pos < p.src.len() {
+        let c = p.src.byte(p.pos)
+        if c >= 48 && c <= 57 {
+            p.pos += 1
+        } else if c == 46 || c == 101 || c == 69 || c == 43 || c == 45 {
+            is_float = true
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+    let raw = p.src[start..p.pos]
+    if is_float {
+        let f = std.num.parse_f64(raw) catch { _ => fail neo4blood.core.NeoError.invalid_arg("Invalid JSON number '$raw'") }
+        return .Float(f)
+    }
+    let n = std.num.parse_i64(raw) catch { _ => fail neo4blood.core.NeoError.invalid_arg("Invalid JSON integer '$raw'") }
+    .Int(n)
+}
+
+pub fn parse_json_value(s: str) -> neo4blood.core.CypherValue fails { neo4blood.core.NeoError } {
+    let p = JsonParser { src: s.clone(), pos: 0 }
+    p.parse_val()?
+}
+
+pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
+    let sep_opt: Option<u64> = try raw.find("\r\n\r\n")
+    let sep_len: u64 = 4
+    let hdr_end: u64 = match sep_opt {
+        .Some(idx) => idx
+        .None => {
+            let lf_opt: Option<u64> = try raw.find("\n\n")
+            let .Some(idx2) = lf_opt else { return .None }
+            sep_len = 2
+            idx2
+        }
+    }
+    let head = raw[0..hdr_end]
+    let body = raw[(hdr_end + sep_len)..raw.len()].clone()
+    let lines = head.lines()
+    if lines.is_empty() { return .None }
+    let req_line = lines[0].trim()
+    let parts = req_line.split(" ")
+    if parts.len() < 2 { return .None }
+    let method = parts[0].trim()
+    let full_path = parts[1].trim()
+    let path = match try full_path.find("?") {
+        .Ok(q) => full_path[0..q].clone()
+        .Err(_) => full_path
+    }
+    let auth_hdr: Option<str> = .None
+    for i in 1..lines.len() {
+        let l = lines[i].trim()
+        let c_res = try l.find(":")
+        if c_res is .Ok(ci) {
+            let k = neo4blood.core.ascii_lower(l[0..ci].trim())
+            if k == "authorization" {
+                auth_hdr = .Some(l[(ci + 1)..l.len()].trim())
+            }
+        }
+    }
+    .Some(HttpRequest { method: method, path: path, auth_header: auth_hdr, body: body })
+}
+
+pub fn format_http_response(res: HttpResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(res.body.len() + 256)
+    let header = "HTTP/1.1 ${res.status} ${res.reason}\r\nContent-Type: ${res.content_type}\r\nContent-Length: ${res.body.len()}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n"
+    out.push_str(header)
+    out.push_str(res.body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn json_resp(status: u16, reason: str, body: str) -> HttpResponse {
+    HttpResponse { status: status, reason: reason.clone(), content_type: "application/json; charset=utf-8", body: body.clone() }
+}
+
+priv fn rows_to_json(rows: Vec<Vec<neo4blood.core.CypherValue>>) -> str {
+    let out = "["
+    for i in 0..rows.len() {
+        if i > 0 { out.push(",") }
+        out.push("[")
+        for j in 0..rows[i].len() {
+            if j > 0 { out.push(",") }
+            out.push(neo4blood.core.value_to_json(rows[i][j]))
+        }
+        out.push("]")
+    }
+    out.push("]")
+    out
+}
+
+priv fn extract_params_from_map(entries: Vec<neo4blood.core.PropEntry>) -> Vec<neo4blood.core.PropEntry> {
+    if neo4blood.core.map_lookup(entries, "parameters") is .Some(.Map(ps)) {
+        return ps
+    }
+    []
+}
+
+priv fn serve_asset_file(assets_dir: str, rel_name: str, content_type: str) -> HttpResponse needs { std.sys.Fs } {
+    let full = std.path.join(assets_dir, rel_name)
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(full)
+    match txt_opt {
+        .Some(content) => HttpResponse { status: 200, reason: "OK", content_type: content_type.clone(), body: content }
+        .None => json_resp(404, "Not Found", "{\"errors\":[{\"code\":\"Neo.ClientError.Request.Invalid\",\"message\":\"Asset not found: $rel_name\"}]}")
+    }
+}
+
+pub fn handle_http_request(
+    req: HttpRequest,
+    mut db: DatabaseEngine,
+    cfg: neo4blood.core.DbConfig,
+) -> HttpResponse needs { std.sys.Fs, std.sys.Clock } {
+    if req.method == "OPTIONS" {
+        return HttpResponse { status: 204, reason: "No Content", content_type: "text/plain", body: "" }
+    }
+
+    // Static Graph Explorer UI assets (no auth required for UI shell)
+    if req.method == "GET" && (req.path == "/" || req.path == "/explorer" || req.path == "/explorer/") {
+        return serve_asset_file(cfg.assets_dir, "index.html", "text/html; charset=utf-8")
+    }
+    if req.method == "GET" && (req.path == "/explorer/explorer.css" || req.path == "/explorer.css") {
+        return serve_asset_file(cfg.assets_dir, "explorer.css", "text/css; charset=utf-8")
+    }
+    if req.method == "GET" && (req.path == "/explorer/explorer.js" || req.path == "/explorer.js") {
+        return serve_asset_file(cfg.assets_dir, "explorer.js", "application/javascript; charset=utf-8")
+    }
+
+    // Health check
+    if req.method == "GET" && (req.path == "/health" || req.path.ends_with("/status")) {
+        let nc = db.store.live_node_count()
+        let rc = db.store.live_rel_count()
+        let tx = db.store.last_tx_id
+        return json_resp(200, "OK", "{\"status\":\"ok\",\"server\":\"Neo4blood/2026.11.0\",\"database\":${neo4blood.core.escape_json_str(db.db_name)},\"nodeCount\":$nc,\"relationshipCount\":$rc,\"lastTxId\":$tx}")
+    }
+
+    // Enforce Basic Auth on DB/API endpoints when auth_enabled
+    let auth_check = try check_basic_auth(cfg, req.auth_header)
+    if auth_check is .Err(e) {
+        return json_resp(401, "Unauthorized", "{\"errors\":[${e.to_json()}]}")
+    }
+
+    // Explorer live schema endpoint: GET /db/{db}/explorer/schema
+    if req.method == "GET" && req.path.ends_with("/explorer/schema") {
+        let schema_json = neo4blood.core.build_schema_summary_json(db.store, db.db_name)
+        return json_resp(200, "OK", schema_json)
+    }
+
+    // Explorer sample Movies graph loader: POST /db/{db}/explorer/sample
+    if req.method == "POST" && req.path.ends_with("/explorer/sample") {
+        let seed_res = try db.seed_movies()
+        match seed_res {
+            .Err(e) => return json_resp(e.http_status, "Error", "{\"errors\":[${e.to_json()}]}")
+            .Ok(counters) => {
+                let qres = try db.execute_autocommit("MATCH (n) OPTIONAL MATCH (n)-[r]->(m) RETURN n, r, m LIMIT 100", [])
+                let graph_json = match qres {
+                    .Ok(r) => neo4blood.core.extract_explorer_graph(db.store, r, true).to_json()
+                    .Err(_) => "{\"nodes\":[],\"relationships\":[]}"
+                }
+                let schema_json = neo4blood.core.build_schema_summary_json(db.store, db.db_name)
+                return json_resp(200, "OK", "{\"counters\":${counters.to_json()},\"schema\":$schema_json,\"graph\":$graph_json}")
+            }
+        }
+    }
+
+    // Explorer neighbor expansion: POST /db/{db}/explorer/expand
+    if req.method == "POST" && req.path.ends_with("/explorer/expand") {
+        let parsed = try parse_json_value(req.body)
+        let .Ok(.Map(entries)) = parsed else {
+            return json_resp(400, "Bad Request", "{\"errors\":[${neo4blood.core.NeoError.invalid_arg("Expected JSON object with nodeId").to_json()}]}")
+        }
+        let .Some(.Int(nid)) = neo4blood.core.map_lookup(entries, "nodeId") else {
+            return json_resp(400, "Bad Request", "{\"errors\":[${neo4blood.core.NeoError.invalid_arg("Missing integer field 'nodeId'").to_json()}]}")
+        }
+        let lim: u64 = match neo4blood.core.map_lookup(entries, "limit") {
+            .Some(.Int(l)) if l > 0 => l.to_u64()
+            _ => 50
+        }
+        let eg = neo4blood.core.expand_node_graph(db.store, nid, lim)
+        return json_resp(200, "OK", "{\"graph\":${eg.to_json()}}")
+    }
+
+    // Explorer Cypher query + graph projection: POST /db/{db}/explorer/query
+    if req.method == "POST" && req.path.ends_with("/explorer/query") {
+        let parsed = try parse_json_value(req.body)
+        let .Ok(.Map(entries)) = parsed else {
+            return json_resp(400, "Bad Request", "{\"errors\":[${neo4blood.core.NeoError.invalid_arg("Expected JSON object with statement").to_json()}]}")
+        }
+        let .Some(.Str(stmt)) = neo4blood.core.map_lookup(entries, "statement") else {
+            return json_resp(400, "Bad Request", "{\"errors\":[${neo4blood.core.NeoError.invalid_arg("Missing string field 'statement'").to_json()}]}")
+        }
+        let params = extract_params_from_map(entries)
+        let t0 = std.sys.Clock.now()
+        let qres = try db.execute_autocommit(stmt, params)
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        match qres {
+            .Err(e) => return json_resp(e.http_status, "Bad Request", "{\"errors\":[${e.to_json()}],\"executionMs\":$elapsed_ms}")
+            .Ok(res) => {
+                let eg = neo4blood.core.extract_explorer_graph(db.store, res, true)
+                let fields_j = neo4blood.core.labels_to_json(res.fields)
+                let rows_j = rows_to_json(res.rows)
+                let schema_j = neo4blood.core.build_schema_summary_json(db.store, db.db_name)
+                return json_resp(200, "OK", "{\"fields\":$fields_j,\"rows\":$rows_j,\"graph\":${eg.to_json()},\"counters\":${res.counters.to_json()},\"plan\":${neo4blood.core.escape_json_str(res.plan_summary)},\"executionMs\":$elapsed_ms,\"schema\":$schema_j}")
+            }
+        }
+    }
+
+    // Neo4j HTTP Query API v2: POST /db/{db}/query/v2
+    if req.method == "POST" && req.path.ends_with("/query/v2") {
+        let parsed = try parse_json_value(req.body)
+        let .Ok(.Map(entries)) = parsed else {
+            return json_resp(400, "Bad Request", "{\"errors\":[${neo4blood.core.NeoError.invalid_arg("Malformed JSON body").to_json()}]}")
+        }
+        let .Some(.Str(stmt)) = neo4blood.core.map_lookup(entries, "statement") else {
+            return json_resp(400, "Bad Request", "{\"errors\":[${neo4blood.core.NeoError.invalid_arg("Missing field 'statement'").to_json()}]}")
+        }
+        let include_counters = match neo4blood.core.map_lookup(entries, "includeCounters") {
+            .Some(.Bool(b)) => b
+            _ => false
+        }
+        let params = extract_params_from_map(entries)
+        let qres = try db.execute_autocommit(stmt, params)
+        match qres {
+            .Err(e) => return json_resp(e.http_status, "Bad Request", "{\"errors\":[${e.to_json()}]}")
+            .Ok(res) => {
+                let fields_j = neo4blood.core.labels_to_json(res.fields)
+                let vals_j = rows_to_json(res.rows)
+                let bm = "[\"neo4blood:tx:${db.store.last_tx_id}\"]"
+                if include_counters {
+                    return json_resp(200, "OK", "{\"data\":{\"fields\":$fields_j,\"values\":$vals_j},\"counters\":${res.counters.to_json()},\"bookmarks\":$bm}")
+                }
+                return json_resp(200, "OK", "{\"data\":{\"fields\":$fields_j,\"values\":$vals_j},\"bookmarks\":$bm}")
+            }
+        }
+    }
+
+    // Neo4j Legacy Transactional Cypher API: POST /db/{db}/tx/commit
+    if req.method == "POST" && req.path.ends_with("/tx/commit") {
+        let parsed = try parse_json_value(req.body)
+        let .Ok(.Map(entries)) = parsed else {
+            return json_resp(400, "Bad Request", "{\"results\":[],\"errors\":[${neo4blood.core.NeoError.invalid_arg("Malformed JSON body").to_json()}]}")
+        }
+        let .Some(.List(stmts)) = neo4blood.core.map_lookup(entries, "statements") else {
+            return json_resp(400, "Bad Request", "{\"results\":[],\"errors\":[${neo4blood.core.NeoError.invalid_arg("Missing 'statements' array").to_json()}]}")
+        }
+        let begin_res = try db.begin_tx()
+        if begin_res is .Err(e) {
+            return json_resp(500, "Internal Server Error", "{\"results\":[],\"errors\":[${e.to_json()}]}")
+        }
+        let results_json = "["
+        let idx: u64 = 0
+        for item in stmts {
+            let .Map(smap) = item else {
+                db.rollback_tx()
+                return json_resp(400, "Bad Request", "{\"results\":[],\"errors\":[${neo4blood.core.NeoError.invalid_arg("Each statement entry must be an object").to_json()}]}")
+            }
+            let .Some(.Str(st_text)) = neo4blood.core.map_lookup(smap, "statement") else {
+                db.rollback_tx()
+                return json_resp(400, "Bad Request", "{\"results\":[],\"errors\":[${neo4blood.core.NeoError.invalid_arg("Missing 'statement' string").to_json()}]}")
+            }
+            let sp = extract_params_from_map(smap)
+            let r = try db.exec_in_tx(st_text, sp)
+            match r {
+                .Err(e) => {
+                    db.rollback_tx()
+                    return json_resp(200, "OK", "{\"results\":[],\"errors\":[${e.to_json()}]}")
+                }
+                .Ok(res) => {
+                    if idx > 0 { results_json.push(",") }
+                    let cols = neo4blood.core.labels_to_json(res.fields)
+                    let data_arr = "["
+                    for ri in 0..res.rows.len() {
+                        if ri > 0 { data_arr.push(",") }
+                        let row_arr = "["
+                        for ci in 0..res.rows[ri].len() {
+                            if ci > 0 { row_arr.push(",") }
+                            row_arr.push(neo4blood.core.value_to_json(res.rows[ri][ci]))
+                        }
+                        row_arr.push("]")
+                        data_arr.push("{\"row\":$row_arr}")
+                    }
+                    data_arr.push("]")
+                    results_json.push("{\"columns\":$cols,\"data\":$data_arr}")
+                    idx += 1
+                }
+            }
+        }
+        let com_res = try db.commit_tx()
+        if com_res is .Err(e) {
+            return json_resp(500, "Internal Server Error", "{\"results\":[],\"errors\":[${e.to_json()}]}")
+        }
+        results_json.push("]")
+        return json_resp(200, "OK", "{\"results\":$results_json,\"errors\":[]}")
+    }
+
+    json_resp(404, "Not Found", "{\"errors\":[{\"code\":\"Neo.ClientError.Request.Invalid\",\"message\":\"Unknown route: ${req.method} ${req.path}\"}]}")
+}

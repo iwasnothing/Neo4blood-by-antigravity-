@@ -1,0 +1,256 @@
+namespace neo4blood.core
+
+@derive(Eq, Show)
+pub struct ExplorerGraph {
+    pub nodes: Vec<NodeValue>,
+    pub rels: Vec<RelValue>,
+}
+
+priv fn add_node_unique(mut g: ExplorerGraph, nv: NodeValue) {
+    for existing in g.nodes {
+        if existing.id == nv.id {
+            return
+        }
+    }
+    g.nodes.push(nv.clone())
+}
+
+priv fn add_rel_unique(mut g: ExplorerGraph, rv: RelValue) {
+    for existing in g.rels {
+        if existing.id == rv.id {
+            return
+        }
+    }
+    g.rels.push(rv.clone())
+}
+
+priv fn collect_value_entities(store: GraphStore, v: CypherValue, mut g: ExplorerGraph) {
+    match v {
+        .Node(n) => {
+            if store.node_to_value(n.id) is .Some(fresh) {
+                add_node_unique(mut g, fresh)
+            } else {
+                add_node_unique(mut g, n)
+            }
+        }
+        .Rel(r) => {
+            let rv = store.rel_to_value(r.id) ?? r.clone()
+            add_rel_unique(mut g, rv)
+            if store.node_to_value(rv.start_id) is .Some(sn) {
+                add_node_unique(mut g, sn)
+            }
+            if store.node_to_value(rv.end_id) is .Some(en) {
+                add_node_unique(mut g, en)
+            }
+        }
+        .Path(p) => {
+            for n in p.nodes { add_node_unique(mut g, n) }
+            for r in p.rels { add_rel_unique(mut g, r) }
+        }
+        .List(xs) => {
+            for x in xs { collect_value_entities(store, x, mut g) }
+        }
+        .Map(ps) => {
+            for p in ps { collect_value_entities(store, p.value, mut g) }
+        }
+        _ => {}
+    }
+}
+
+pub fn extract_explorer_graph(store: GraphStore, result: QueryResult, connect_result_nodes: bool) -> ExplorerGraph {
+    let g = ExplorerGraph { nodes: [], rels: [] }
+    for row in result.rows {
+        for cell in row {
+            collect_value_entities(store, cell, mut g)
+        }
+    }
+    if connect_result_nodes && g.nodes.len() > 1 {
+        let node_ids: Vec<i64> = []
+        for n in g.nodes { node_ids.push(n.id) }
+        for r in store.rels {
+            if !r.alive { continue }
+            if node_ids.contains(r.start_id) && node_ids.contains(r.end_id) {
+                if store.rel_to_value(r.id) is .Some(rv) {
+                    add_rel_unique(mut g, rv)
+                }
+            }
+        }
+    }
+    g
+}
+
+pub fn expand_node_graph(store: GraphStore, node_id: i64, limit: u64) -> ExplorerGraph {
+    let g = ExplorerGraph { nodes: [], rels: [] }
+    if store.node_to_value(node_id) is .Some(center) {
+        add_node_unique(mut g, center)
+    } else {
+        return g
+    }
+    let steps = store.incident_steps(node_id, .Both, [])
+    let count: u64 = 0
+    for st in steps {
+        if count >= limit { break }
+        let rid = st.0
+        let neighbor_id = st.1
+        if store.rel_to_value(rid) is .Some(rv) {
+            add_rel_unique(mut g, rv)
+        }
+        if store.node_to_value(neighbor_id) is .Some(nv) {
+            add_node_unique(mut g, nv)
+        }
+        count += 1
+    }
+    g
+}
+
+pub fn ExplorerGraph.to_json(g: ExplorerGraph) -> str {
+    let ns = "["
+    for i in 0..g.nodes.len() {
+        if i > 0 { ns.push(",") }
+        ns.push(node_to_json(g.nodes[i]))
+    }
+    ns.push("]")
+    let rs = "["
+    for i in 0..g.rels.len() {
+        if i > 0 { rs.push(",") }
+        rs.push(rel_to_json(g.rels[i]))
+    }
+    rs.push("]")
+    "{\"nodes\":$ns,\"relationships\":$rs}"
+}
+
+pub fn build_schema_summary_json(store: GraphStore, db_name: str) -> str {
+    let node_count = store.live_node_count()
+    let rel_count = store.live_rel_count()
+
+    let label_names: Vec<str> = []
+    let label_counts: Vec<u64> = []
+    let prop_keys: Vec<str> = []
+    for n in store.nodes {
+        if !n.alive { continue }
+        for lbl in n.labels {
+            let found = false
+            for i in 0..label_names.len() {
+                if label_names[i] == lbl {
+                    label_counts[i] += 1
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                label_names.push(lbl.clone())
+                label_counts.push(1)
+            }
+        }
+        for p in n.props {
+            if !prop_keys.contains(p.key) { prop_keys.push(p.key.clone()) }
+        }
+    }
+
+    let rtype_names: Vec<str> = []
+    let rtype_counts: Vec<u64> = []
+    for r in store.rels {
+        if !r.alive { continue }
+        let found = false
+        for i in 0..rtype_names.len() {
+            if rtype_names[i] == r.rel_type {
+                rtype_counts[i] += 1
+                found = true
+                break
+            }
+        }
+        if !found {
+            rtype_names.push(r.rel_type.clone())
+            rtype_counts.push(1)
+        }
+        for p in r.props {
+            if !prop_keys.contains(p.key) { prop_keys.push(p.key.clone()) }
+        }
+    }
+
+    let lbl_json = "["
+    for i in 0..label_names.len() {
+        if i > 0 { lbl_json.push(",") }
+        lbl_json.push("{\"name\":${escape_json_str(label_names[i])},\"count\":${label_counts[i]}}")
+    }
+    lbl_json.push("]")
+
+    let rt_json = "["
+    for i in 0..rtype_names.len() {
+        if i > 0 { rt_json.push(",") }
+        rt_json.push("{\"name\":${escape_json_str(rtype_names[i])},\"count\":${rtype_counts[i]}}")
+    }
+    rt_json.push("]")
+
+    for tid in 0..store.schema.prop_keys.names.len() {
+        if store.schema.prop_keys.lookup_name(tid.to_u32()) is .Some(pk) {
+            if !prop_keys.contains(pk) { prop_keys.push(pk) }
+        }
+    }
+    let pk_json = labels_to_json(prop_keys)
+
+    let idx_json = "["
+    for i in 0..store.schema.indexes.len() {
+        if i > 0 { idx_json.push(",") }
+        let idx = store.schema.indexes[i]
+        idx_json.push("{\"name\":${escape_json_str(idx.name)},\"label\":${escape_json_str(idx.label)},\"property\":${escape_json_str(idx.property_key)}}")
+    }
+    idx_json.push("]")
+
+    let con_json = "["
+    for i in 0..store.schema.constraints.len() {
+        if i > 0 { con_json.push(",") }
+        let c = store.schema.constraints[i]
+        let kind_s = match c.kind {
+            .NodePropertyUniqueness => "UNIQUENESS"
+            .NodePropertyExistence => "NODE_PROPERTY_EXISTENCE"
+            .RelPropertyExistence => "REL_PROPERTY_EXISTENCE"
+        }
+        con_json.push("{\"name\":${escape_json_str(c.name)},\"kind\":${escape_json_str(kind_s)},\"entity\":${escape_json_str(c.entity_token)},\"property\":${escape_json_str(c.property_key)}}")
+    }
+    con_json.push("]")
+
+    "{\"database\":${escape_json_str(db_name)},\"nodeCount\":$node_count,\"relationshipCount\":$rel_count,\"labels\":$lbl_json,\"relationshipTypes\":$rt_json,\"propertyKeys\":$pk_json,\"indexes\":$idx_json,\"constraints\":$con_json}"
+}
+
+pub fn sample_movies_statements() -> Vec<str> {
+    [
+        "CREATE CONSTRAINT person_name_unique IF NOT EXISTS FOR (p:Person) REQUIRE p.name IS UNIQUE",
+        "CREATE CONSTRAINT movie_title_unique IF NOT EXISTS FOR (m:Movie) REQUIRE m.title IS UNIQUE",
+        "MERGE (m:Movie {title: 'The Matrix'}) ON CREATE SET m.released = 1999, m.tagline = 'Welcome to the Real World'",
+        "MERGE (m:Movie {title: 'The Matrix Reloaded'}) ON CREATE SET m.released = 2003, m.tagline = 'Free your mind'",
+        "MERGE (m:Movie {title: 'John Wick'}) ON CREATE SET m.released = 2014, m.tagline = 'Do not set him off'",
+        "MERGE (m:Movie {title: 'Speed'}) ON CREATE SET m.released = 1994, m.tagline = 'Get ready for rush hour'",
+        "MERGE (p:Person {name: 'Keanu Reeves'}) ON CREATE SET p.born = 1964",
+        "MERGE (p:Person {name: 'Carrie-Anne Moss'}) ON CREATE SET p.born = 1967",
+        "MERGE (p:Person {name: 'Laurence Fishburne'}) ON CREATE SET p.born = 1961",
+        "MERGE (p:Person {name: 'Hugo Weaving'}) ON CREATE SET p.born = 1960",
+        "MERGE (p:Person {name: 'Lana Wachowski'}) ON CREATE SET p.born = 1965",
+        "MERGE (p:Person {name: 'Lilly Wachowski'}) ON CREATE SET p.born = 1967",
+        "MERGE (p:Person {name: 'Joel Silver'}) ON CREATE SET p.born = 1952",
+        "MERGE (p:Person {name: 'Sandra Bullock'}) ON CREATE SET p.born = 1964",
+        "MERGE (p:Person {name: 'Chad Stahelski'}) ON CREATE SET p.born = 1968",
+        "MERGE (g:Genre {name: 'Sci-Fi'})",
+        "MERGE (g:Genre {name: 'Action'})",
+        "MATCH (p:Person {name: 'Keanu Reeves'}), (m:Movie {title: 'The Matrix'}) MERGE (p)-[:ACTED_IN {role: 'Neo'}]->(m)",
+        "MATCH (p:Person {name: 'Carrie-Anne Moss'}), (m:Movie {title: 'The Matrix'}) MERGE (p)-[:ACTED_IN {role: 'Trinity'}]->(m)",
+        "MATCH (p:Person {name: 'Laurence Fishburne'}), (m:Movie {title: 'The Matrix'}) MERGE (p)-[:ACTED_IN {role: 'Morpheus'}]->(m)",
+        "MATCH (p:Person {name: 'Hugo Weaving'}), (m:Movie {title: 'The Matrix'}) MERGE (p)-[:ACTED_IN {role: 'Agent Smith'}]->(m)",
+        "MATCH (p:Person {name: 'Lana Wachowski'}), (m:Movie {title: 'The Matrix'}) MERGE (p)-[:DIRECTED]->(m)",
+        "MATCH (p:Person {name: 'Lilly Wachowski'}), (m:Movie {title: 'The Matrix'}) MERGE (p)-[:DIRECTED]->(m)",
+        "MATCH (p:Person {name: 'Joel Silver'}), (m:Movie {title: 'The Matrix'}) MERGE (p)-[:PRODUCED]->(m)",
+        "MATCH (p:Person {name: 'Keanu Reeves'}), (m:Movie {title: 'The Matrix Reloaded'}) MERGE (p)-[:ACTED_IN {role: 'Neo'}]->(m)",
+        "MATCH (p:Person {name: 'Carrie-Anne Moss'}), (m:Movie {title: 'The Matrix Reloaded'}) MERGE (p)-[:ACTED_IN {role: 'Trinity'}]->(m)",
+        "MATCH (p:Person {name: 'Laurence Fishburne'}), (m:Movie {title: 'The Matrix Reloaded'}) MERGE (p)-[:ACTED_IN {role: 'Morpheus'}]->(m)",
+        "MATCH (p:Person {name: 'Lana Wachowski'}), (m:Movie {title: 'The Matrix Reloaded'}) MERGE (p)-[:DIRECTED]->(m)",
+        "MATCH (p:Person {name: 'Keanu Reeves'}), (m:Movie {title: 'John Wick'}) MERGE (p)-[:ACTED_IN {role: 'John Wick'}]->(m)",
+        "MATCH (p:Person {name: 'Chad Stahelski'}), (m:Movie {title: 'John Wick'}) MERGE (p)-[:DIRECTED]->(m)",
+        "MATCH (p:Person {name: 'Keanu Reeves'}), (m:Movie {title: 'Speed'}) MERGE (p)-[:ACTED_IN {role: 'Jack Traven'}]->(m)",
+        "MATCH (p:Person {name: 'Sandra Bullock'}), (m:Movie {title: 'Speed'}) MERGE (p)-[:ACTED_IN {role: 'Annie Porter'}]->(m)",
+        "MATCH (a:Person {name: 'Keanu Reeves'}), (b:Person {name: 'Laurence Fishburne'}) MERGE (a)-[:CO_STARRED_WITH]->(b)",
+        "MATCH (m:Movie {title: 'The Matrix'}), (g:Genre {name: 'Sci-Fi'}) MERGE (m)-[:IN_GENRE]->(g)",
+        "MATCH (m:Movie {title: 'The Matrix Reloaded'}), (g:Genre {name: 'Sci-Fi'}) MERGE (m)-[:IN_GENRE]->(g)",
+        "MATCH (m:Movie {title: 'John Wick'}), (g:Genre {name: 'Action'}) MERGE (m)-[:IN_GENRE]->(g)",
+        "MATCH (m:Movie {title: 'Speed'}), (g:Genre {name: 'Action'}) MERGE (m)-[:IN_GENRE]->(g)",
+    ]
+}

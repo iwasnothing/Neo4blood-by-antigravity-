@@ -1,0 +1,24 @@
+{
+  "description": "Sanitized HTTP Query API v2, Explorer API, WAL recovery, and CLI conformance cases",
+  "http_query_v2": {
+    "request": {
+      "method": "POST",
+      "path": "/db/neo4j/query/v2",
+      "body": { "statement": "RETURN 1 + 2 AS sum, 'hello' AS greeting", "includeCounters": true }
+    },
+    "expected_status": 200,
+    "expected_fields": ["sum", "greeting"],
+    "expected_values": [[3, "hello"]]
+  },
+  "auth_basic_sanitized": {
+    "principal": "neo4j",
+    "credential": "<FAKE_PASSWORD>",
+    "unauthorized_code": "Neo.ClientError.Security.Unauthorized",
+    "unauthorized_gql": "42NFF"
+  },
+  "wal_recovery": {
+    "magic": "N4BL",
+    "torn_tail_bytes_hex": "4e34424c00010000",
+    "expected_behavior": "Recover all valid prior committed transactions and safely ignore torn tail"
+  }
+}

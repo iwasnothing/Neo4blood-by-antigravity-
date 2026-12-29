@@ -1,0 +1,98 @@
+namespace neo4blood.core
+
+pub type Port = u16 where self >= 1
+
+@derive(Eq, Show)
+pub struct DbConfig {
+    pub bind_host: str = "127.0.0.1",
+    pub bolt_port: Port = 7687,
+    pub http_port: Port = 7474,
+    pub data_dir: str = "./data",
+    pub default_db: str = "neo4j",
+    pub auth_enabled: bool = false,
+    pub auth_user: str = "neo4j",
+    pub auth_password: str = "neo4blood",
+    pub assets_dir: str = "../assets/explorer",
+}
+
+pub fn DbConfig.defaults() -> DbConfig {
+    DbConfig {}
+}
+
+priv fn parse_port_str(s: str) -> Port fails { NeoError } {
+    let raw = std.num.parse_u64(s.trim()) catch {
+        _ => fail NeoError.invalid_arg("invalid port number: $s")
+    }
+    if raw > 65535 {
+        fail NeoError.invalid_arg("port out of range: $s")
+    }
+    let p16 = raw.to_u16()
+    let .Some(p) = Port.check(p16) else {
+        fail NeoError.invalid_arg("port must be >= 1: $s")
+    }
+    p
+}
+
+priv fn parse_host_port(val: str) -> (Option<str>, Port) fails { NeoError } {
+    let trimmed = val.trim()
+    let colon = try trimmed.find(":")
+    match colon {
+        .Ok(idx) => {
+            let host = trimmed[0..idx].trim()
+            let port_str = trimmed[(idx + 1)..trimmed.len()].trim()
+            let p = parse_port_str(port_str)?
+            if host.is_empty() {
+                (.None, p)
+            } else {
+                (.Some(host), p)
+            }
+        }
+        .Err(_) => {
+            let p = parse_port_str(trimmed)?
+            (.None, p)
+        }
+    }
+}
+
+pub fn DbConfig.parse_conf(text: str) -> DbConfig fails { NeoError } {
+    let cfg = DbConfig.defaults()
+    let lines = text.lines()
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") {
+            continue
+        }
+        let eq_res = try t.find("=")
+        let .Ok(eq_idx) = eq_res else {
+            fail NeoError.invalid_arg("malformed config line (missing '='): $t")
+        }
+        let key = t[0..eq_idx].trim()
+        let val = t[(eq_idx + 1)..t.len()].trim()
+        if key == "server.bolt.listen_address" || key == "dbms.connector.bolt.listen_address" {
+            let hp = parse_host_port(val)?
+            if hp.0 is .Some(h) {
+                cfg.bind_host = h
+            }
+            cfg.bolt_port = hp.1
+        } else if key == "server.http.listen_address" || key == "dbms.connector.http.listen_address" {
+            let hp = parse_host_port(val)?
+            if hp.0 is .Some(h) {
+                cfg.bind_host = h
+            }
+            cfg.http_port = hp.1
+        } else if key == "server.directories.data" || key == "dbms.directories.data" {
+            cfg.data_dir = val
+        } else if key == "initial.dbms.default_database" || key == "dbms.default_database" {
+            cfg.default_db = val
+        } else if key == "dbms.security.auth_enabled" {
+            cfg.auth_enabled = val == "true"
+        } else if key == "neo4blood.auth.user" {
+            cfg.auth_user = val
+        } else if key == "neo4blood.auth.password" {
+            cfg.auth_password = val
+        } else if key == "neo4blood.assets_dir" {
+            cfg.assets_dir = val
+        }
+    }
+    cfg
+}

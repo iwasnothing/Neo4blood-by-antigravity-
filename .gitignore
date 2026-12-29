@@ -1,0 +1,15 @@
+# Large generated Graphify binary/JSON index & cache (keep GRAPH_REPORT.md tracked)
+graphify-out/graph.json
+graphify-out/cache/
+graphify-out/.graphify_analysis.json
+graphify-out/.graphify_partition_cache.json
+graphify-out/manifest.json
+
+# Blood build outputs & local test DB artifacts
+blood/.blood/
+blood/target/
+blood/neo4blood
+blood/data/
+*.db-wal
+*.tmp
+.DS_Store
